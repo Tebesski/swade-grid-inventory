@@ -1,12 +1,13 @@
-import {ID, dimensions, findSpace, inventoryParent, settings} from "./model.mjs";
-import {inventory, move} from "./actions.mjs";
+import {ID, findSpace, inventoryParent, settings} from "./model.mjs";
+import {itemShape, turnItem} from "./item-shape.mjs";
+import {inventory, move, rotation} from "./actions.mjs";
 import {soundPath} from "./sounds.mjs";
 import {adjacentTokens, advanceSearch, isLootContainer, isLootToken, lootItems, overallSearch, searchProgress} from "./loot-model.mjs";
 
 const channel = `module.${ID}`;
 const requests = new Map();
 const sessions = new Map();
-let queue = Promise.resolve();
+const queues = new Map();
 let changed = () => {};
 
 export function onLootChanged(callback) {
@@ -45,6 +46,11 @@ function scopeItems(user, token, container, state) {
   return lootItems(token.actor, container ?? null, state);
 }
 
+function lootPlacement(state, candidate, preferredRotation) {
+  const rotated = preferredRotation ?? rotation(state, candidate);
+  return findSpace(state, candidate, rotated) ?? {kind: "loose", rotated};
+}
+
 function context(user, request, requireAdjacent = true) {
   const token = fromUuidSync(request.token);
   if (!user?.active || !token || (!isLootToken(token) && request.action !== "pause")) throw new Error("This token is no longer lootable.");
@@ -66,9 +72,7 @@ async function handle(user, request) {
   const saved = user.getFlag(ID, "lootProgress")?.[progressKey(token, container)];
   let items = scopeItems(user, token, container, state);
   let progress = searchProgress(items, saved);
-  if (saved?.pending !== progress.pending || saved?.duration !== progress.duration) {
-    await saveProgress(user, token, progress, container);
-  }
+  let dirty = saved?.pending !== progress.pending || saved?.duration !== progress.duration;
   const session = sessions.get(key);
   if (request.action === "pause" || request.action === "step") {
     if (session && session.pending === progress.pending) {
@@ -76,10 +80,13 @@ async function handle(user, request) {
         ? advanceSearch(progress, Date.now() - session.started)
         : {...progress, elapsed: Math.min(progress.duration, progress.elapsed + Date.now() - session.started)};
       progress = searchProgress(items, progress);
-      await saveProgress(user, token, progress, container);
+      dirty = true;
     }
     sessions.delete(key);
-    if (request.action === "pause") return {};
+    if (request.action === "pause") {
+      if (dirty) await saveProgress(user, token, progress, container);
+      return {};
+    }
   }
   if (request.action === "take" || request.action === "describe") {
     if (!progress.revealed.includes(request.item)) throw new Error("Search this item before taking it.");
@@ -93,14 +100,13 @@ async function handle(user, request) {
     const destination = looter?.actor;
     if (!item || destination?.type !== "character"
       || (!user.isGM && !destination.testUserPermission(user, "OWNER"))) throw new Error("Choose your character to receive the loot.");
-    await move(destination, item, (state, candidate) => findSpace(state, candidate) ?? {kind: "loose"}, {quantity: request.quantity});
+    await move(destination, item, lootPlacement, {quantity: request.quantity, gmOverride: user.isGM});
     state = inventory(token.actor);
     items = scopeItems(user, token, container, state);
     progress = searchProgress(items, progress);
-    await saveProgress(user, token, progress, container);
-    game.socket.emit(channel, {kind: "changed", token: token.uuid});
-    changed(token.uuid);
+    dirty = true;
   }
+  if (dirty) await saveProgress(user, token, progress, container);
   const current = sessions.get(key);
   if (progress.pending && current?.pending !== progress.pending) {
     sessions.set(key, {pending: progress.pending, started: Date.now(), token: token.uuid, container});
@@ -112,6 +118,8 @@ async function handle(user, request) {
   const storage = state.grids.get(container);
   const grid = storage && !storage.list
     ? {width: storage.width, height: storage.height, pattern: storage.pattern, color: storage.color} : null;
+  const soundRules = game.settings.get(ID, "soundRules");
+  const soundDefaults = game.settings.get(ID, "soundDefault");
   return {
     name: container ? token.actor.items.get(container).name : token.name, actor: token.actor.uuid, container,
     sounds: token.flags[ID].loot.sounds ?? token.actor.flags?.[ID]?.loot?.sounds ?? {},
@@ -120,12 +128,12 @@ async function handle(user, request) {
       const placement = state.placements.get(item.id);
       let footprint;
       if (grid && placement?.kind === "grid" && placement.container === container) {
-        const [width, height] = dimensions(item, placement.rotated);
-        footprint = {x: placement.x, y: placement.y, width, height, rotated: !!placement.rotated};
+        const {width, height, runs} = itemShape(settings(item), placement.rotated);
+        footprint = {x: placement.x, y: placement.y, width, height, rotated: turnItem(placement.rotated), ...(runs ? {runs} : {})};
       }
       if (!revealed.has(item.id)) return {hidden: true, searching: item.id === progress.pending, row: index, footprint};
       return {id: item.id, name: item.name, img: item.img, quantity: item.system.quantity ?? 1,
-        revealSound: soundPath(item, "place", game.settings.get(ID, "soundRules"), game.settings.get(ID, "soundDefault")),
+        revealSound: soundPath(item, "place", soundRules, soundDefaults),
         footprint, fillImage: !!settings(item).fillImage,
         container: isLootContainer(item)};
     }),
@@ -134,15 +142,20 @@ async function handle(user, request) {
   };
 }
 
+function enqueue(token, action) {
+  const previous = queues.get(token) ?? Promise.resolve();
+  const operation = previous.catch(() => {}).then(action);
+  queues.set(token, operation);
+  return operation.finally(() => { if (queues.get(token) === operation) queues.delete(token); });
+}
+
 function execute(message) {
-  const operation = queue.catch(() => {}).then(() => {
+  return enqueue(message.token, () => {
     const user = game.users.get(message.user);
     if (message.action === "deposit") return deposit(user, message);
     if (!["open", "refresh", "step", "pause", "take", "describe"].includes(message.action)) throw new Error("Unknown loot action.");
     return handle(user, message);
   });
-  queue = operation.catch(() => {});
-  return operation;
 }
 
 async function deposit(user, request) {
@@ -151,17 +164,15 @@ async function deposit(user, request) {
   const permitted = item?.actor ? item.actor.testUserPermission(user, "OWNER")
     : item?.testUserPermission(user, "OBSERVER");
   if (!item || !permitted) throw new Error("You cannot move this item.");
-  await move(token.actor, item, (state, candidate) => findSpace(state, candidate) ?? {kind: "loose"});
-  game.socket.emit(channel, {kind: "changed", token: token.uuid});
-  changed(token.uuid);
+  await move(token.actor, item, (state, candidate) => lootPlacement(state, candidate, request.rotation));
   return {};
 }
 
-export function lootRequest(action, token, looter, item, {container, quantity} = {}) {
+export function lootRequest(action, token, looter, item, {container, quantity, rotation} = {}) {
   const gm = activeGM();
   if (!gm) return Promise.reject(new Error("An active GM is required to loot this token."));
   const message = {kind: "request", id: foundry.utils.randomID(), user: game.user.id, action,
-    token: token.uuid, looter: looter?.uuid, item, container, quantity};
+    token: token.uuid, looter: looter?.uuid, item, container, quantity, rotation};
   if (gm.id === game.user.id) return execute(message);
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -194,25 +205,41 @@ export function installLootService() {
       kind: "response", id: message.id, user: message.user, error: error.message
     }));
   });
-  Hooks.on("updateUser", (user, changes) => {
-    if (changes.active === false) {
-      for (const [key, session] of sessions) {
-        if (!key.startsWith(`${user.id}:`)) continue;
-        const token = fromUuidSync(session.token);
-        if (token) {
-          const progress = searchProgress(lootItems(token.actor, session.container), user.getFlag(ID, "lootProgress")?.[progressKey(token, session.container)]);
-          if (progress.pending === session.pending) {
-            progress.elapsed = Math.min(progress.duration, progress.elapsed + Date.now() - session.started);
-            void saveProgress(user, token, progress, session.container).catch(console.error);
-          }
-        }
+  Hooks.on("userConnected", (user, active) => {
+    if (active || activeGM()?.id !== game.user.id) return;
+    const disconnectedAt = Date.now();
+    for (const [key, session] of sessions) {
+      if (!key.startsWith(`${user.id}:`)) continue;
+      void enqueue(session.token, async () => {
+        if (sessions.get(key) !== session) return;
         sessions.delete(key);
-      }
+        const token = fromUuidSync(session.token);
+        if (!token?.actor) return;
+        const saved = user.getFlag(ID, "lootProgress")?.[progressKey(token, session.container)];
+        if (saved?.pending === session.pending) {
+          const elapsed = Math.min(saved.duration, saved.elapsed + Math.max(0, disconnectedAt - session.started));
+          await saveProgress(user, token, {...saved, elapsed}, session.container);
+        }
+      }).catch(console.error);
     }
   });
-  for (const event of ["createItem", "updateItem", "deleteItem"]) Hooks.on(event, item => {
-    if (activeGM()?.id !== game.user.id || item.actor?.type !== "npc") return;
-    game.socket.emit(channel, {kind: "changed", actor: item.actor.uuid});
-    changed(item.actor.uuid);
+  Hooks.on("deleteToken", token => {
+    for (const [key, session] of sessions) {
+      if (session.token === token.uuid) sessions.delete(key);
+    }
   });
+  const changedActors = new Set();
+  const notifyItemChange = item => {
+    if (activeGM()?.id !== game.user.id || item.actor?.type !== "npc") return;
+    const actor = item.actor.uuid;
+    if (changedActors.has(actor)) return;
+    changedActors.add(actor);
+    queueMicrotask(() => {
+      changedActors.delete(actor);
+      game.socket.emit(channel, {kind: "changed", actor});
+      changed(actor);
+    });
+  };
+  Hooks.on("createItem", (item, options) => { if (!options?.sgiSwapStaging) notifyItemChange(item); });
+  for (const event of ["updateItem", "deleteItem"]) Hooks.on(event, notifyItemChange);
 }

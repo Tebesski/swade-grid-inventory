@@ -3,6 +3,7 @@ import {warn} from "./actions.mjs";
 import {node, renderGridSurface} from "./view.mjs";
 import {CELL} from "./board.mjs";
 import {displayedShape} from "./container-shape.mjs";
+import {clipItemShape, renderItemRotation} from "./item-shape.mjs";
 import {playFileSound} from "./sounds.mjs";
 import {adjacentTokens, isLootToken} from "./loot-model.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
@@ -69,7 +70,7 @@ class LootWindow extends ApplicationV2 {
   }
 
   async open() {
-    this.data = await this.request("open");
+    await this.updateSearch("open");
     this.revealed = new Set(this.data.items.filter(item => !item.hidden).map(item => item.id));
     if (this.closed) return;
     await this.render({force: true});
@@ -79,6 +80,11 @@ class LootWindow extends ApplicationV2 {
 
   request(action, item, options = {}) {
     return lootRequest(action, this.token, this.looter, item, {container: this.container, ...options});
+  }
+
+  async updateSearch(action, item, options) {
+    this.data = await this.request(action, item, options);
+    this.searchDeadline = performance.now() + this.data.remaining;
   }
 
   async _renderHTML() {
@@ -157,8 +163,9 @@ class LootWindow extends ApplicationV2 {
       const tile = item.hidden ? this.hiddenItem(doc, item, "div") : node(doc, "div");
       tile.classList.add("sgi-item", "sgi-item-grid", "sgi-loot-grid-item");
       tile.style.gridArea = `${y - region.y + 1} / ${x - region.x + 1} / span ${height} / span ${width}`;
+      if (item.footprint.runs) clipItemShape(tile, item.footprint);
       if (!item.hidden) {
-        tile.classList.toggle("sgi-rotated", rotated);
+        renderItemRotation(tile, rotated);
         if (!this.revealed.has(item.id)) tile.classList.add("sgi-loot-row-new");
         tile.append(this.openControl(doc, item, true), this.takeControl(doc, item));
         if (item.quantity > 1) tile.append(node(doc, "span", "sgi-qty", `×${item.quantity}`));
@@ -266,7 +273,8 @@ class LootWindow extends ApplicationV2 {
       if (this.closed || !this.data.pending) void sound?.stop();
       return sound;
     });
-    this.timer = setTimeout(() => void this.step().catch(error => this.fail(error)), Math.max(10, this.data.remaining));
+    this.timer = setTimeout(() => void this.step().catch(error => this.fail(error)),
+      Math.max(10, this.searchDeadline - performance.now()));
   }
 
   stopLoop() {
@@ -278,7 +286,7 @@ class LootWindow extends ApplicationV2 {
     if (this.closed || this.busy) return;
     this.busy = true;
     try {
-      this.data = await this.request("step");
+      await this.updateSearch("step");
       if (!this.closed) await this.render();
     } finally {
       this.busy = false;
@@ -291,8 +299,8 @@ class LootWindow extends ApplicationV2 {
     this.busy = true;
     try {
       const quantity = await chooseLootQuantity(item);
-      if (quantity == null) return;
-      this.data = await this.request("take", item.id, {quantity});
+      if (quantity == null || this.closed) return;
+      await this.updateSearch("take", item.id, {quantity});
       if (!this.closed) await this.render();
     } finally {
       this.busy = false;
@@ -305,7 +313,7 @@ class LootWindow extends ApplicationV2 {
     this.busy = true;
     clearTimeout(this.timer);
     try {
-      this.data = await this.request("refresh");
+      await this.updateSearch("refresh");
       if (!this.closed) await this.render();
     } finally {
       this.busy = false;
@@ -410,16 +418,28 @@ export function installLoot() {
     manager.callbacks.clickLeft2 = prototype._onClickLeft2;
   }
   Hooks.on("renderTokenHUD", renderLootHUD);
-  const reposition = () => { for (const app of windows.values()) app.anchor(); };
+  let anchorFrame = null;
+  const reposition = () => {
+    if (!windows.size || anchorFrame !== null) return;
+    anchorFrame = requestAnimationFrame(() => {
+      anchorFrame = null;
+      for (const app of windows.values()) app.anchor();
+    });
+  };
   Hooks.on("canvasPan", reposition);
-  const validate = () => {
+  const validate = changed => {
+    if (!windows.size) return;
+    const uuid = (changed.document ?? changed).uuid;
     for (const app of windows.values()) {
+      if (app.token.uuid !== uuid && app.looter?.uuid !== uuid) continue;
       if (!isLootToken(app.token) || (!game.user.isGM && (app.token.hidden || !adjacentTokens(app.looter, app.token)))) void app.close();
-      else app.anchor();
+      else reposition();
     }
   };
   Hooks.on("updateToken", validate);
-  Hooks.on("refreshToken", validate);
+  Hooks.on("refreshToken", (token, flags) => {
+    if (flags.refreshPosition || flags.refreshElevation || flags.refreshShape || flags.refreshSize || flags.refreshVisibility) validate(token);
+  });
   Hooks.on("deleteToken", token => {
     for (const app of windows.values()) if (app.token.uuid === token.uuid) void app.close();
   });
@@ -429,11 +449,13 @@ export function installLoot() {
       if (app.token.uuid === uuid || app.data?.actor === uuid) queueRefresh(app);
     }
   });
-  for (const event of ["createItem", "updateItem", "deleteItem"]) Hooks.on(event, item => {
+  const refreshForItem = item => {
     for (const app of windows.values()) {
       if (app.data?.actor !== item.actor?.uuid) continue;
       queueRefresh(app);
     }
-  });
+  };
+  Hooks.on("createItem", (item, options) => { if (!options?.sgiSwapStaging) refreshForItem(item); });
+  for (const event of ["updateItem", "deleteItem"]) Hooks.on(event, refreshForItem);
 }
 

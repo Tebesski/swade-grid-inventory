@@ -5,7 +5,6 @@ export const containerPainter = `<fieldset class="sgi-container-painter">
   <legend>${sbsI18n("swade-grid-inventory.UI.Storageshape_4121d63f7a")}</legend>
   <div class="sgi-painter-tools" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Paintingtools_bf31aee2f3")}">
     <button type="button" data-paint-mode="paint" aria-pressed="true">${sbsI18n("swade-grid-inventory.UI.Paint_50d0cceb2f")}</button>
-    <button type="button" data-paint-mode="erase" aria-pressed="false">${sbsI18n("swade-grid-inventory.UI.Erase_511a2da097")}</button>
     <button type="button" data-paint-mode="rectangle" aria-pressed="false">${sbsI18n("swade-grid-inventory.UI.Rectangle_0306996228")}</button>
     <button type="button" data-paint-clear>${sbsI18n("swade-grid-inventory.UI.Clear_83b12c2216")}</button>
     <output aria-live="polite"></output>
@@ -58,7 +57,7 @@ export function bindContainerPainter(root, data) {
     stroke.preview.style.gridArea = `${y + 1} / ${x + 1} / span ${height} / span ${width}`;
   }
   function line(start, end) {
-    for (const cell of traceCells(start, end)) setCell(cell, mode === "paint");
+    for (const cell of traceCells(start, end)) setCell(cell, !stroke.erase);
     count();
   }
   editor.addEventListener("click", event => {
@@ -75,13 +74,17 @@ export function bindContainerPainter(root, data) {
       count();
     }
   });
+  canvas.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    event.stopPropagation();
+  });
   canvas.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || stroke) return;
+    if ((event.button !== 0 && event.button !== 2) || stroke) return;
     event.preventDefault();
     canvas.setPointerCapture(event.pointerId);
     const start = point(event);
-    stroke = {id: event.pointerId, start, previous: start};
-    if (mode === "rectangle") {
+    stroke = {id: event.pointerId, start, previous: start, erase: event.button === 2};
+    if (mode === "rectangle" && !stroke.erase) {
       stroke.preview = doc.createElement("span");
       stroke.preview.className = "sgi-painter-rectangle";
       canvas.append(stroke.preview);

@@ -1,5 +1,5 @@
 import {findSpace, isGear} from "./model.mjs";
-import {move, warn} from "./actions.mjs";
+import {move, rotation, warn} from "./actions.mjs";
 import {isLootToken} from "./loot-model.mjs";
 import {lootRequest} from "./loot-service.mjs";
 import {playerLooter} from "./loot-ui.mjs";
@@ -17,6 +17,25 @@ export function installTokenDrops() {
   }, {capture: true});
 }
 
+export async function handleTokenGearDrop(token, item, {sgiRotation} = {}) {
+  if (!isGear(item)) return false;
+  if (!token.actor.isOwner && isLootToken(token.document)) {
+    const looter = playerLooter(token.document);
+    if (!looter) throw new Error("Move your character next to the loot token.");
+    await lootRequest("deposit", token.document, looter, item.uuid, {rotation: sgiRotation});
+  } else {
+    if (!token.actor.isOwner) throw new Error("You cannot change this token's inventory.");
+    // Dropping on the same actor is already satisfied and must not move its equipment.
+    if (item.actor?.uuid !== token.actor.uuid) {
+      await move(token.actor, item, (state, candidate) => {
+        const rotated = sgiRotation ?? rotation(state, candidate);
+        return findSpace(state, candidate, rotated) ?? {kind: "loose", rotated};
+      });
+    }
+  }
+  return true;
+}
+
 export function dropItemOnToken(canvas, data) {
   if (data.type !== "Item") return;
   const tokens = canvas.tokens.placeables.filter(token => token.visible && token.actor);
@@ -28,17 +47,7 @@ export function dropItemOnToken(canvas, data) {
   if (!token) return;
   void (async () => {
     const item = await CONFIG.Item.documentClass.fromDropData(data);
-    if (!item || !isGear(item)) throw new Error("Only inventory items can be dropped onto a token.");
-    if (!token.actor.isOwner && isLootToken(token.document)) {
-      const looter = playerLooter(token.document);
-      if (!looter) throw new Error("Move your character next to the loot token.");
-      await lootRequest("deposit", token.document, looter, item.uuid);
-    } else {
-      if (!token.actor.isOwner) throw new Error("You cannot change this token's inventory.");
-      // Dropping on the same actor is already satisfied and must not move its equipment.
-      if (item.actor?.uuid === token.actor.uuid) return;
-      await move(token.actor, item, (state, candidate) => findSpace(state, candidate) ?? {kind: "loose"});
-    }
+    if (!item || !await handleTokenGearDrop(token, item, data)) throw new Error("Only inventory items can be dropped onto a token.");
   })().catch(warn);
   return false;
 }

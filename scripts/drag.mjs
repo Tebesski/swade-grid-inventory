@@ -2,6 +2,7 @@ import {dimensions, settings, usesExactGridDrop} from "./model.mjs";
 import {rotation} from "./actions.mjs";
 import {CELL} from "./board.mjs";
 import {playSound} from "./sounds.mjs";
+import {clipItemShape, itemShape, quarterTurns, renderItemRotation, turnItem} from "./item-shape.mjs";
 
 const drags = new WeakMap();
 const PICKUP_SCALE = 1.16;
@@ -36,7 +37,7 @@ export function installPickup(layout, getItem, state, actor) {
   layout.addEventListener("pointerdown", event => {
     if (event.shiftKey) return;
     const tile = event.target.closest("[data-sgi-draggable]");
-    if (!tile || tile.matches(".sgi-dragging, .sgi-moving") || event.button !== 0 || !event.isPrimary || drags.has(doc)) return;
+    if (!tile || tile.closest(".sgi-dragging, .sgi-moving, .sgi-removing") || event.button !== 0 || !event.isPrimary || drags.has(doc)) return;
     const item = getItem(tile);
     if (!item) return;
     cancel?.();
@@ -51,14 +52,17 @@ export function installPickup(layout, getItem, state, actor) {
     const pickup = {item, actor, layout, tile, offset, rotated: rotation(state, item), exactGridDrop: usesExactGridDrop(state, item)};
     const art = tile.querySelector(".sgi-item-art");
     const artBounds = art.getBoundingClientRect();
-    const turned = pickup.rotated;
+    const initialTurns = quarterTurns(pickup.rotated);
+    const sideways = initialTurns % 2 === 1;
     const fromSlot = origin?.kind === "slot";
     const [columns, rows] = dimensions(item);
-    const artWidth = (fromSlot ? columns * CELL : turned ? artBounds.height : artBounds.width) * PICKUP_SCALE;
-    const artHeight = (fromSlot ? rows * CELL : turned ? artBounds.width : artBounds.height) * PICKUP_SCALE;
-    const grabX = ((start.x - artBounds.left) / artBounds.width - 0.5) * (turned ? artHeight : artWidth);
-    const grabY = ((start.y - artBounds.top) / artBounds.height - 0.5) * (turned ? artWidth : artHeight);
+    const artWidth = (fromSlot ? columns * CELL : sideways ? artBounds.height : artBounds.width) * PICKUP_SCALE;
+    const artHeight = (fromSlot ? rows * CELL : sideways ? artBounds.width : artBounds.height) * PICKUP_SCALE;
+    const grabX = ((start.x - artBounds.left) / artBounds.width - 0.5) * (sideways ? artHeight : artWidth);
+    const grabY = ((start.y - artBounds.top) / artBounds.height - 0.5) * (sideways ? artWidth : artHeight);
+    const anchors = [[grabX, grabY], [-grabY, grabX], [-grabX, -grabY], [grabY, -grabX]];
     let ghost;
+    let ghostRotation;
     let dragging = false;
     let pointer = event;
     let lastTarget;
@@ -72,10 +76,12 @@ export function installPickup(layout, getItem, state, actor) {
     }));
     function paint() {
       if (!ghost) return;
-      const [x, y] = pickup.rotated === turned ? [grabX, grabY]
-        : pickup.rotated ? [-grabY, grabX] : [grabY, -grabX];
+      const [x, y] = anchors[quarterTurns(quarterTurns(pickup.rotated) - initialTurns)];
       ghost.style.translate = `${pointer.clientX - x - artWidth / 2}px ${pointer.clientY - y - artHeight / 2}px`;
-      ghost.classList.toggle("sgi-rotated", pickup.rotated);
+      if (ghostRotation !== pickup.rotated) {
+        ghostRotation = pickup.rotated;
+        renderItemRotation(ghost, ghostRotation);
+      }
     }
     function updateTarget(target) {
       if (target !== lastTarget) {
@@ -118,8 +124,8 @@ export function installPickup(layout, getItem, state, actor) {
       let target = doc.elementFromPoint(pointer.clientX, pointer.clientY);
       const scrolled = autoScroll(target);
       if (scrolled) target = doc.elementFromPoint(pointer.clientX, pointer.clientY);
-      if (moved) paint();
       if (moved || scrolled || target !== lastTarget) updateTarget(target);
+      if (moved) paint();
       moved = false;
       if (scrolled) frame = win.requestAnimationFrame(updateFrame);
     }
@@ -136,6 +142,8 @@ export function installPickup(layout, getItem, state, actor) {
       ghost.style.width = `${artWidth}px`;
       ghost.style.height = `${artHeight}px`;
       const preview = art.cloneNode();
+      const shape = itemShape(settings(item));
+      if (shape.runs) clipItemShape(preview, shape);
       if (fromSlot && settings(item).fillImage) preview.classList.add("sgi-fill-image");
       ghost.append(preview);
       doc.body.append(ghost);
@@ -168,6 +176,7 @@ export function installPickup(layout, getItem, state, actor) {
         if (destination?.closest(".sgi-layout, .sgi-container-tab")) {
           if (destination.closest(DROP_TARGETS)) send("sgi-inventory-drop", destination);
         } else if (destination && !layout.closest(".application")?.contains(destination)) {
+          pickup.transfer.setData("text/plain", JSON.stringify({...item.toDragData(), sgiRotation: pickup.rotated}));
           send("drop", destination);
         }
       }
@@ -204,8 +213,9 @@ export function installPickup(layout, getItem, state, actor) {
       begin();
       const [width, height] = dimensions(item, pickup.rotated);
       const {x, y} = pickup.offset;
-      pickup.offset = pickup.rotated ? {x: y, y: width - 1 - x} : {x: height - 1 - y, y: x};
-      pickup.rotated = !pickup.rotated;
+      const clockwise = event.deltaY > 0;
+      pickup.offset = clockwise ? {x: height - 1 - y, y: x} : {x: y, y: width - 1 - x};
+      pickup.rotated = turnItem(pickup.rotated, clockwise ? 1 : -1);
       if (dragging) requestPaint();
     }, {capture: true, passive: false, signal});
     doc.addEventListener("pointerup", event => {

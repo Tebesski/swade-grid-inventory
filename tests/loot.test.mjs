@@ -67,7 +67,28 @@ test("GM loot service resumes individual searches, validates access, and transfe
   }
   const scene = {id: "scene", uuid: "Scene.scene", grid: {size: 100, distance: 5, type: 1}};
   const actor = (uuid, type) => ({uuid, type, system: {}, isOwner: true, items: new Items(),
-    testUserPermission: user => user.isGM || uuid === user.character});
+    testUserPermission: user => user.isGM || uuid === user.character,
+    async createEmbeddedDocuments(_type, data) {
+      return data.map(source => {
+        const item = {...source, id: source._id, actor: this};
+        this.items.set(item.id, item);
+        return item;
+      });
+    },
+    async updateEmbeddedDocuments(_type, updates) {
+      return updates.map(update => {
+        const item = this.items.get(update._id);
+        item.system.quantity = update["system.quantity"];
+        return item;
+      });
+    },
+    async deleteEmbeddedDocuments(_type, ids) {
+      return ids.map(id => {
+        const item = this.items.get(id);
+        this.items.delete(id);
+        return item;
+      });
+    }});
   const npc = actor("Actor.npc", "npc");
   const character = actor("Actor.player", "character");
   const token = {id: "npc", uuid: "Scene.scene.Token.npc", name: "Loot", parent: scene,
@@ -95,9 +116,11 @@ test("GM loot service resumes individual searches, validates access, and transfe
   const users = new Map([gm, alice, bob].map(user => [user.id, user]));
   users.activeGM = gm;
   let listener;
-  globalThis.Hooks = {on() {}};
+  const hooks = new Map();
+  globalThis.Hooks = {on(event, callback) { hooks.set(event, callback); }};
   globalThis.fromUuidSync = uuid => docs.get(uuid);
-  globalThis.game = {user: gm, users, settings: {get: (_scope, key) => key === "soundRules" ? [] : false},
+  const soundSettings = {soundRules: [], soundDefault: {drag: "pickup.ogg", place: "reveal.ogg"}};
+  globalThis.game = {user: gm, users, settings: {get: (_scope, key) => soundSettings[key] ?? false},
     socket: {on(channel, callback) { listener = callback; }, emit(channel, message) {
       if (message.kind === "response") {
         const response = responses.get(message.id);
@@ -117,21 +140,6 @@ test("GM loot service resumes individual searches, validates access, and transfe
       node[keys.at(-1)] = value;
     }
     return target;
-  }}, documents: {async modifyBatch(operations) {
-    return operations.map(operation => operation.action === "create"
-      ? operation.data.map(data => {
-        const item = {...data, id: data._id};
-        operation.parent.items.set(item.id, item);
-        return item;
-      }) : operation.action === "update" ? operation.updates.map(update => {
-        const item = operation.parent.items.get(update._id);
-        item.system.quantity = update["system.quantity"];
-        return item;
-      }) : operation.ids.map(id => {
-        const item = operation.parent.items.get(id);
-        operation.parent.items.delete(id);
-        return item;
-      }));
   }}};
   const send = (user, action, item, options = {}) => new Promise((resolve, reject) => {
     const id = "request" + ++sequence;
@@ -146,13 +154,16 @@ test("GM loot service resumes individual searches, validates access, and transfe
     assert.equal(initial.items.length, 2);
     assert.ok(initial.items.every(item => item.hidden && !item.id && !item.name));
     now += 400;
-    await send(alice, "pause");
+    alice.active = false;
+    hooks.get("userConnected")(alice, false);
     now += 10000;
+    alice.active = true;
     assert.equal((await send(alice, "open")).remaining, 600);
     assert.equal((await send(bob, "open")).remaining, 1000);
     now += 600;
     let result = await send(alice, "step");
     assert.deepEqual(result.items.filter(item => !item.hidden).map(item => item.id), ["a"]);
+    assert.equal(result.items[0].revealSound, "reveal.ogg");
     result = await send(bob, "step");
     assert.ok(result.items.every(item => item.hidden));
     assert.equal(result.remaining, 400);
@@ -172,7 +183,7 @@ test("GM loot service resumes individual searches, validates access, and transfe
     const pack = makeItem("d", CONTAINER, {flags: {[ID]: {item: {container: {pattern: ["###", "#.#", "###"]}}}}});
     makeItem("e", "gear", {system: {quantity: 3, equipStatus: 1, description: "<p>Inside the pack</p>"},
       flags: {[ID]: {item: {width: 2, height: 1},
-        placement: {kind: "grid", container: "d", x: 0, y: 0, rotated: true}}}});
+        placement: {kind: "grid", container: "d", x: 0, y: 0, rotated: 3}}}});
     result = await send(alice, "refresh");
     assert.equal(result.items.length, 2, "Nested contents must appear only inside their container.");
     await assert.rejects(send(bob, "open", undefined, {container: "d"}), /Search the container/);
@@ -183,13 +194,13 @@ test("GM loot service resumes individual searches, validates access, and transfe
     assert.equal(result.items.length, 1);
     assert.equal(result.items[0].hidden, true);
     assert.deepEqual(result.grid.pattern, ["###", "#.#", "###"]);
-    assert.deepEqual(result.items[0].footprint, {x: 0, y: 0, width: 1, height: 2, rotated: true});
+    assert.deepEqual(result.items[0].footprint, {x: 0, y: 0, width: 1, height: 2, rotated: 3});
     assert.equal(result.items[0].name, undefined);
     assert.equal(result.overall.fraction, 0);
     now += 1000;
     result = await send(alice, "step", undefined, {container: "d"});
     assert.equal(result.items[0].id, "e");
-    assert.deepEqual(result.items[0].footprint, {x: 0, y: 0, width: 1, height: 2, rotated: true});
+    assert.deepEqual(result.items[0].footprint, {x: 0, y: 0, width: 1, height: 2, rotated: 3});
     assert.equal(result.overall.fraction, 1);
     pack.flags[ID].item.container.layout = "list";
     assert.equal((await send(alice, "refresh", undefined, {container: "d"})).grid, null);
@@ -198,7 +209,9 @@ test("GM loot service resumes individual searches, validates access, and transfe
     assert.match(detail.description, /Inside the pack/);
     await send(alice, "take", "e", {container: "d", quantity: 1});
     assert.equal(npc.items.get("e").system.quantity, 2);
-    assert.equal([...character.items].find(item => item.name === "e").system.quantity, 1);
+    const split = [...character.items].find(item => item.name === "e");
+    assert.equal(split.system.quantity, 1);
+    assert.equal(split.flags[ID].placement.rotated, 3);
     assert.equal((await send(alice, "refresh", undefined, {container: "d"})).overall.fraction, 1);
     await assert.rejects(send(alice, "take", "e", {container: "d", quantity: 9}), /stack changed/);
     assert.equal(npc.items.get("e").system.quantity, 2);

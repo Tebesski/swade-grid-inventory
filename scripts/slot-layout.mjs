@@ -10,13 +10,25 @@ export function slotOrder(a, b) {
   return (a.groupOrder ?? 0) - (b.groupOrder ?? 0);
 }
 
+const cell = ({row, column}) => `${row}:${column}`;
+
+export function slotCells(entries) {
+  const cells = new Map();
+  for (const entry of entries) {
+    if (entry.group || !slotPosition(entry)) continue;
+    const key = cell(entry);
+    if (!cells.has(key)) cells.set(key, entry);
+  }
+  return cells;
+}
+
 export function firstSlotPosition(entries) {
-  const occupied = new Set(entries.filter(entry => !entry.group && slotPosition(entry))
-    .map(entry => `${entry.row}:${entry.column}`));
+  const occupied = slotCells(entries);
   for (let index = 0; ; index++) {
     const row = Math.floor(index / SLOT_COLUMNS) + 1;
     const column = index % SLOT_COLUMNS + 1;
-    if (!occupied.has(`${row}:${column}`)) return {row, column};
+    const position = {row, column};
+    if (!occupied.has(cell(position))) return position;
   }
 }
 
@@ -32,11 +44,13 @@ export function placeLayoutEntry(entries, source, destination) {
     return;
   }
 
-  const previous = source.group ? null : slotPosition(source);
   if (destination) {
-    const displaced = entries.find(entry => entry !== source && !entry.group
-      && entry.row === destination.row && entry.column === destination.column);
-    if (displaced) Object.assign(displaced, previous ?? {row: null, column: null});
+    const cells = slotCells(entries);
+    const displaced = cells.get(cell(destination));
+    if (displaced && displaced !== source) {
+      const previous = cells.get(cell(source)) === source ? slotPosition(source) : null;
+      Object.assign(displaced, previous ?? {row: null, column: null});
+    }
   }
   Object.assign(source, destination ?? {row: null, column: null}, {group: null, groupOrder: null});
 }

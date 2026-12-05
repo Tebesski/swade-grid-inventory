@@ -1,12 +1,17 @@
 import {t as sbsI18n, a as sbsI18nAttribute} from "./i18n.mjs";
 import {
-  CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, equipStatus, findSpace, fitListContents, isGear, planMove,
-  containerQuantityError, hasInventory, isNaturalWeapon, isPartyStorage, occupiedChildren, readPlacement, settings
+  CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
+  findSpace, fitListContents, gridError, isGear, planMove,
+  containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, plannedInventory, readPlacement,
+  replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
 } from "./model.mjs";
 import {playSound} from "./sounds.mjs";
+import {bulkContainerError, bulkEnabled, bulkMaximumError} from "./bulk.mjs";
+import {cachedInventory} from "./inventory-cache.mjs";
+import {turnItem} from "./item-shape.mjs";
 
 const queues = new Map();
-let transfers = Promise.resolve();
+const transferChildren = new WeakMap();
 const placementPath = `flags.${ID}.placement`;
 
 export function warn(error) {
@@ -16,45 +21,82 @@ export function warn(error) {
 }
 
 export function serialize(actor, action) {
-  const previous = queues.get(actor.uuid) ?? Promise.resolve();
-  const current = previous.catch(() => {}).then(() => {
+  return enqueueActor(actor, () => {
     if (!actor.isOwner || (!hasInventory(actor) && actor.type !== "npc")) throw new Error(sbsI18n("swade-grid-inventory.UI.Youcannoteditthisinventory_42194cd608"));
     return action();
   });
+}
+
+function enqueueActor(actor, action) {
+  const previous = queues.get(actor.uuid) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(action);
   queues.set(actor.uuid, current);
   return current.finally(() => {
     if (queues.get(actor.uuid) === current) queues.delete(actor.uuid);
   });
 }
 
+function serializeInventories(actor, origin, action) {
+  if (!origin || actor.uuid === origin.uuid) return serialize(actor, action);
+  if (actor.uuid.localeCompare(origin.uuid) < 0) return serialize(actor, () => enqueueActor(origin, action));
+  return enqueueActor(origin, () => serialize(actor, action));
+}
+
 export function inventory(actor) {
-  return buildState(actor.items.contents, baseSlots(actor));
+  const slots = baseSlots(actor);
+  return cachedInventory(actor, slots, () => buildState(actor.items.contents, slots));
 }
 
 export function checkQuantityUpdate(item, changes) {
   const actor = item.actor;
-  if (!hasInventory(actor)) return;
+  if (!hasInventory(actor) && actor?.type !== "npc") return;
   const quantity = changes.system?.quantity ?? changes["system.quantity"];
   if (quantity == null || Number(quantity) <= Number(item.system.quantity)) return;
   const state = inventory(actor);
+  if (bulkEnabled()) {
+    const edited = item.clone(changes, {keepId: true});
+    const next = buildState(actor.items.contents.map(entry => entry.id === item.id ? edited : entry), baseSlots(actor));
+    const error = bulkContainerError(state, next) || bulkMaximumError(actor, state, next);
+    if (error) { warn(error); return false; }
+  }
   const parent = state.placements.get(item.id);
   if (parent?.kind !== "grid") return;
-  const edited = {id: item.id, type: item.type, flags: item.flags, system: {...item.system, quantity}};
-  const error = containerQuantityError(state, edited, parent.container);
+  const edited = candidateData(item, item.id, {...item.system, weight: item.system.weight, quantity});
+  const error = state.bulk ? containerQuantityError(state, edited, parent.container)
+    : storageError(state, edited, parent.container);
   if (error) {
     warn(error);
     return false;
   }
 }
 
+export function checkBulkPlacementUpdate(item, changes, options = {}) {
+  if (!bulkEnabled() || options.sgiBulkValidated || item.actor?.type !== "character") return;
+  const moved = changes.system?.equipStatus != null || changes["system.equipStatus"] != null
+    || changes[`flags.${ID}.placement`] != null || changes.flags?.[ID]?.placement != null;
+  if (!moved) return;
+  const actor = item.actor;
+  const nextItem = item.clone(changes, {keepId: true});
+  const before = inventory(actor);
+  const after = buildState(actor.items.contents.map(entry => entry.id === item.id ? nextItem : entry), baseSlots(actor));
+  const error = bulkContainerError(before, after) || bulkMaximumError(actor, before, after);
+  if (error) { warn(error); return false; }
+}
+
 function placementUpdate(item, target) {
   const status = equipStatus(item, target);
   const placement = {kind: target.kind, slot: target.slot ?? null, twoHands: !!target.twoHands,
-    container: target.container ?? null, x: target.x ?? null, y: target.y ?? null, rotated: !!target.rotated,
+    container: target.container ?? null, x: target.x ?? null, y: target.y ?? null, rotated: turnItem(target.rotated),
     equipStatus: status ?? null};
   const update = {[placementPath]: placement};
   if (status !== undefined && status !== item.system.equipStatus) update["system.equipStatus"] = status;
   return update;
+}
+
+function restorePlacement(item) {
+  const saved = item.flags?.[ID]?.placement;
+  return {_id: item.id, ...(saved === undefined ? {[`flags.${ID}.-=placement`]: null} : {[placementPath]: saved}),
+    ...(item.system.equipStatus === undefined ? {} : {"system.equipStatus": item.system.equipStatus})};
 }
 
 export function prepareStorageItems(actor, rootId, documents) {
@@ -72,8 +114,48 @@ export function prepareStorageItems(actor, rootId, documents) {
   });
 }
 
+export function prepareCarriedItems(actor, documents, {quantities = new Map()} = {}) {
+  if (!hasInventory(actor)) return documents;
+  const slots = baseSlots(actor);
+  const items = actor.items.contents.filter(item => quantities.get(item.id) !== 0)
+    .map(item => quantities.has(item.id) ? item.clone({"system.quantity": quantities.get(item.id)}, {keepId: true}) : item);
+  let state = buildState(items, slots);
+  return documents.map(data => {
+    const carried = {...data, system: {...data.system, equipStatus: CONFIG.SWADE.CONST.EQUIP_STATE.CARRIED}};
+    const candidate = {...carried, id: foundry.utils.randomID()};
+    const isCarriedGrid = id => {
+      let current = id;
+      const seen = new Set();
+      while (current && !seen.has(current)) {
+        if (state.rootGrids.has(current)) return true;
+        seen.add(current);
+        current = inventoryParent(state, current)?.id;
+      }
+      return false;
+    };
+    for (const id of state.grids.keys()) {
+      if (!isCarriedGrid(id)) continue;
+      const fit = findSpace(state, candidate, false, id);
+      if (!fit) continue;
+      const placed = foundry.utils.mergeObject(carried, placementUpdate(candidate, fit), {inplace: false});
+      const next = buildState([...items, {...placed, id: candidate.id}], slots);
+      if (!next.placements.has(candidate.id)) continue;
+      const capacityError = state.bulk ? bulkContainerError(state, next) || bulkMaximumError(actor, state, next)
+        : weightContainerError(state, next);
+      if (capacityError) continue;
+      items.push({...placed, id: candidate.id});
+      state = next;
+      return placed;
+    }
+    const unplaced = foundry.utils.deepClone(carried);
+    if (unplaced.flags?.[ID]) delete unplaced.flags[ID].placement;
+    return unplaced;
+  });
+}
+
 export function rotation(state, item) {
-  return !!(state.placements.get(item.id) ?? readPlacement(item, state.slots))?.rotated;
+  const placement = state?.placements.get(item.id) ?? (state && readPlacement(item, state.slots));
+  return turnItem(placement?.rotated ?? item.flags?.[ID]?.placement?.rotated);
 }
 
 export function belongsTo(actor, item) {
@@ -82,25 +164,39 @@ export function belongsTo(actor, item) {
 }
 
 function candidateData(item, id, system = item.system) {
-  return {id, type: item.type, isPhysicalItem: item.isPhysicalItem, name: item.name, system, flags: item.flags};
+  return {id, type: item.type, isPhysicalItem: item.isPhysicalItem, name: item.name, system, flags: item.flags, flagSource: item};
 }
 
-function copyItems(item, quantity) {
-  const source = item.actor ? inventory(item.actor) : null;
+function childrenToCopy(source) {
+  if (transferChildren.has(source)) return transferChildren.get(source);
   const children = new Map();
-  const copied = new Set();
-  for (const child of source?.items.values() ?? []) {
-    const placement = child.flags?.[ID]?.placement ?? source.placements.get(child.id);
+  for (const child of source.items.values()) {
+    if (source.stored.has(child.id)) continue;
+    const placement = source.placements.get(child.id) ?? readPlacement(child, source.slots) ?? child.flags?.[ID]?.placement;
     const parent = placement?.kind === "grid" ? placement.container
-      : placement?.kind === "slot" ? source.attachmentSlots.get(placement.slot)?.parent.id : null;
+      : placement?.kind === "combat-mount" ? placement.parent
+        : placement?.kind === "slot" ? source.attachmentSlots.get(placement.slot)?.parent.id : null;
     if (!parent) continue;
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push({item: child, placement});
   }
+  transferChildren.set(source, children);
+  return children;
+}
+
+export function hasInventoryContents(item) {
+  return !!item.actor && childrenToCopy(inventory(item.actor)).has(item.id);
+}
+
+function copyItems(item, quantity) {
+  const source = item.actor ? inventory(item.actor) : null;
+  const children = source && childrenToCopy(source);
+  if (quantity !== undefined && children?.has(item.id)) throw new Error("A loaded container must be moved as a whole.");
+  const copied = new Set();
   const documents = [];
   const candidates = [];
   const sourceIds = [];
-  copy(item, {kind: "loose"});
+  copy(item, {kind: "loose", rotated: rotation(source, item)});
   return {documents, candidates, sourceIds};
 
   function copy(original, placement) {
@@ -111,14 +207,21 @@ function copyItems(item, quantity) {
     data._id = foundry.utils.randomID();
     data.folder = null;
     const candidate = candidateData(original, data._id, data.system);
-    foundry.utils.mergeObject(data, placementUpdate(candidate, placement));
+    if (placement.kind === "combat-mount") {
+      data.flags["swade-better-combat"].mountedTo = placement.parent;
+      if (data.flags[ID]) delete data.flags[ID].placement;
+    } else {
+      if (data.flags?.["swade-better-combat"]) delete data.flags["swade-better-combat"].mountedTo;
+      foundry.utils.mergeObject(data, placementUpdate(candidate, placement));
+    }
     candidate.flags = data.flags;
     documents.push(data);
     candidates.push(candidate);
     sourceIds.push(original.id);
-    for (const child of children.get(original.id) ?? []) {
+    for (const child of children?.get(original.id) ?? []) {
       const placement = child.placement;
       if (placement.kind === "grid") copy(child.item, {...placement, container: data._id});
+      else if (placement.kind === "combat-mount") copy(child.item, {...placement, parent: data._id});
       else {
         const {key} = source.attachmentSlots.get(placement.slot);
         copy(child.item, {...placement, inactive: true, slot: `${data._id}:${key}`});
@@ -127,24 +230,153 @@ function copyItems(item, quantity) {
   }
 }
 
-export function move(actor, source, destination, {owned = belongsTo(actor, source), onPlanned, quantity} = {}) {
-  if (!owned && source.actor && !source.pack) {
-    const pending = transfers.catch(() => {}).then(() => moveItem(actor, source, destination, {owned, onPlanned, quantity}));
-    transfers = pending.then(() => {}, () => {});
-    return pending;
-  }
-  return moveItem(actor, source, destination, {owned, onPlanned, quantity});
+function preservesContents(next, imported) {
+  return imported.candidates.slice(1).every(child => {
+    const actual = next.placements.get(child.id);
+    const host = child.flags?.["swade-better-combat"]?.mountedTo;
+    if (host) return actual?.kind === "combat-mount" && actual.parent === host;
+    const expected = child.flags[ID].placement;
+    return actual && actual.kind === expected.kind && actual.container === expected.container && actual.slot === expected.slot;
+  });
 }
 
-function moveItem(actor, source, destination, {owned, onPlanned, quantity}) {
-  return serialize(actor, async () => {
+function exchangeInto(actor, before, outgoing, incoming, from, to, rotated) {
+  const leaving = new Set(outgoing.sourceIds);
+  const items = [...actor.items.contents.filter(item => !leaving.has(item.id)), ...incoming.candidates];
+  const item = incoming.candidates[0];
+  for (const target of replacementPlacements(item, from, to, rotated)) {
+    const next = validateExchange(before, baseSlots(actor), items, new Map([[item.id, target]]));
+    if (!next || !preservesContents(next, incoming) || bulkMaximumError(actor, before, next)) continue;
+    return target;
+  }
+  return null;
+}
+
+function planSwap(actor, item, other, rotated) {
+  const origin = item?.actor;
+  if (!origin?.isOwner || !actor.isOwner || item.pack || origin.system.locked || actor.system.locked) return null;
+  if (origin.items.get(item.id) !== item || actor.items.get(other.id) !== other || item === other) return null;
+  if ([item, other].some(entry => entry.flags?.["swade-better-setting"]?.partyStorageRoot)) return null;
+  const destination = inventory(actor);
+  if (belongsTo(actor, item)) {
+    const quick = repositionGridPair(destination, item, other, rotated);
+    if (quick !== undefined) return quick && {target: quick.get(item.id), back: quick.get(other.id), changes: quick, destination};
+    const plan = swapPlacements(destination, baseSlots(actor), item, other, rotated);
+    if (!plan || bulkMaximumError(actor, destination, plan.next)) return null;
+    return {target: plan.changes.get(item.id), back: plan.changes.get(other.id), changes: plan.changes, destination};
+  }
+  const source = inventory(origin);
+  const from = source.placements.get(item.id);
+  const to = destination.placements.get(other.id);
+  if (from?.kind !== "grid" || to?.kind !== "grid") return null;
+  const incoming = copyItems(item);
+  const outgoing = copyItems(other);
+  const target = exchangeInto(actor, destination, outgoing, incoming, from, to, rotated);
+  if (!target) return null;
+  const back = exchangeInto(origin, source, incoming, outgoing, to, from);
+  return back && {target, back, incoming, outgoing};
+}
+
+export function previewSwap(actor, item, other, rotated) {
+  try {
+    return planSwap(actor, item, other, rotated)?.target;
+  } catch {
+    // A malformed container can fail to copy. Let the drop report the error.
+    return undefined;
+  }
+}
+
+export function trySwap(actor, item, other, rotated, onPlanned) {
+  const origin = item.actor;
+  if (!origin || item.pack) return null;
+  const run = async () => {
+    const plan = planSwap(actor, item, other, rotated);
+    if (!plan) return null;
+    onPlanned?.(plan.target, [
+      {item, actor, target: plan.target},
+      {item: other, actor: origin, target: plan.back}
+    ]);
+    if (plan.changes) {
+      const updates = [...plan.changes].map(([id, placement]) => ({_id: id, ...placementUpdate(plan.destination.items.get(id), placement)}));
+      await savePlacements(actor, updates);
+    }
+    else await exchangeDocuments(actor, origin, plan);
+    void playSound(other, plan.back.kind === "slot" ? "equip" : "place");
+    return plan.target;
+  };
+  return serializeInventories(actor, origin, run);
+}
+
+async function savePlacements(actor, updates) {
+  if (!updates.length) return;
+  const restore = updates.length > 1 ? updates.map(({_id}) => restorePlacement(actor.items.get(_id))) : [];
+  const options = {sgiBulkValidated: true};
+  try {
+    const updated = await actor.updateEmbeddedDocuments("Item", updates, options);
+    if (updated.length !== updates.length) throw new Error(sbsI18n("swade-grid-inventory.UI.Theinventorymovecouldnotbe_e0db48c6c7"));
+  } catch (error) {
+    if (restore.length) await actor.updateEmbeddedDocuments("Item", restore, options);
+    throw error;
+  }
+}
+
+async function exchangeDocuments(actor, origin, {incoming, outgoing, target, back}) {
+  const sides = [
+    {actor, arriving: incoming, leaving: outgoing, target},
+    {actor: origin, arriving: outgoing, leaving: incoming, target: back}
+  ];
+  for (const side of sides) {
+    const {arriving, leaving} = side;
+    foundry.utils.mergeObject(arriving.documents[0], placementUpdate(arriving.candidates[0], side.target));
+    side.originals = leaving.sourceIds.map(id => side.actor.items.get(id).toObject());
+  }
+  try {
+    // Confirm both copies before deleting either original. Foundry batches can
+    // report partial results when another module vetoes a document operation.
+    await foundry.documents.modifyBatch(sides.map(({actor: parent, arriving}) => ({
+      action: "create", documentName: "Item", parent, data: arriving.documents, keepId: true, sgiTransfer: true,
+      // Both actors will render when the confirmed originals are removed.
+      render: false, sgiSwapStaging: true
+    })));
+    if (sides.some(side => side.arriving.candidates.some(item => !side.actor.items.get(item.id)))) {
+      throw new Error("Both items could not be copied for the swap.");
+    }
+    await foundry.documents.modifyBatch(sides.map(({actor: parent, leaving}) => ({
+      action: "delete", documentName: "Item", parent, ids: [...leaving.sourceIds]
+    })));
+    if (sides.some(side => side.leaving.sourceIds.some(id => side.actor.items.get(id)))) {
+      throw new Error("Both originals could not be removed for the swap.");
+    }
+  } catch (error) {
+    for (const side of sides) {
+      const missing = side.originals.filter(data => !side.actor.items.get(data._id));
+      if (missing.length) await side.actor.createEmbeddedDocuments("Item", missing, {keepId: true, sgiTransfer: true});
+    }
+    // Keep copies available if Foundry could not restore a deleted original.
+    if (sides.every(side => side.originals.every(data => side.actor.items.get(data._id)))) {
+      for (const side of sides) {
+        const copies = side.arriving.candidates.map(item => item.id).filter(id => side.actor.items.get(id));
+        if (copies.length) await side.actor.deleteEmbeddedDocuments("Item", copies);
+      }
+    }
+    throw error;
+  }
+}
+
+export function move(actor, source, destination, {owned = belongsTo(actor, source), onPlanned, quantity, gmOverride = globalThis.game?.user?.isGM} = {}) {
+  return moveItem(actor, source, destination, {owned, onPlanned, quantity, gmOverride});
+}
+
+function moveItem(actor, source, destination, {owned, onPlanned, quantity, gmOverride = globalThis.game?.user?.isGM, duplicate = false}) {
+  const from = !owned && !duplicate && !source.pack ? source.actor : null;
+  return serializeInventories(actor, from, async () => {
     const slots = baseSlots(actor);
     const local = owned;
-    const item = local ? actor.items.get(source.id) : source;
+    const item = local || duplicate ? actor.items.get(source.id) : source;
     if (!item || !isGear(item)) throw new Error(sbsI18n("swade-grid-inventory.UI.Thisitemcannotbeaddedto_152c9510cf"));
     if (item.flags?.["swade-better-setting"]?.partyStorageRoot) throw new Error(sbsI18n("swade-grid-inventory.UI.UseUpgradestomanagethisstorage_addfcd18f4"));
     const origin = item.actor;
-    const transfer = !local && origin && !item.pack;
+    const transfer = !local && !duplicate && origin && !item.pack;
     if (transfer && (!origin.isOwner || origin.system.locked)) throw new Error(sbsI18n("swade-grid-inventory.UI.Youneedaccesstobothinventories_e89b103394"));
     if (transfer && origin.items.get(item.id) !== item) throw new Error("This item has already been moved or removed.");
     const available = Number(item.system.quantity ?? 1);
@@ -152,24 +384,33 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity}) {
       throw new Error("The stack changed. Choose an available quantity.");
     }
     const partial = transfer && quantity !== undefined && quantity < available;
-    if (partial && occupiedChildren(inventory(origin), item)) throw new Error("A loaded container must be moved as a whole.");
     if (isPartyStorage(actor) && actor.system.locked) throw new Error(sbsI18n("swade-grid-inventory.UI.Thisinventoryislocked_04e4e97a5c"));
     // A compendium or world item can share an ID with an existing embedded document.
     const imported = local ? null : copyItems(item, partial ? quantity : undefined);
     const candidate = imported?.candidates[0] ?? item;
-    const items = [...actor.items.contents, ...(imported?.candidates ?? [])];
-    const state = buildState(items, slots);
+    const items = local ? actor.items.contents : [...actor.items.contents, ...imported.candidates];
+    const state = local ? inventory(actor) : buildState(items, slots);
     const requested = typeof destination === "function" ? destination(state, candidate) : destination;
-    const changes = planMove(items, slots, candidate, requested, state);
-    if (imported?.candidates.length > 1) {
-      const final = buildState(items, slots, changes);
-      for (const child of imported.candidates.slice(1)) {
-        const expected = child.flags[ID].placement;
-        const actual = final.placements.get(child.id);
-        if (!actual || actual.kind !== expected.kind || actual.container !== expected.container || actual.slot !== expected.slot) {
-          throw new Error(`The contents of ${item.name} could not be preserved. The transfer was cancelled.`);
-        }
+    let changes, final;
+    if (local && canRepositionInGrid(state, item, requested)) {
+      const error = gridError(state, item, requested);
+      if (error) throw new Error(error);
+      changes = new Map([[item.id, requested]]);
+    } else {
+      changes = planMove(items, slots, candidate, requested, state);
+      final = plannedInventory(changes);
+    }
+    if (final && state.bulk && actor.type === "character" && !gmOverride) {
+      const error = bulkMaximumError(actor, state, final, gmOverride);
+      if (error) {
+        if (!duplicate) throw new Error(error);
+        changes = planMove(items, slots, candidate, {kind: "loose", rotated: requested.rotated}, state);
+        final = plannedInventory(changes);
       }
+    }
+    if (imported && !preservesContents(final, imported)) {
+      if (duplicate) throw new Error(sbsI18n("swade-grid-inventory.UI.Couldnotadd_d62fe8dae6", {p0: item.name}));
+      throw new Error(`The contents of ${item.name} could not be preserved. The transfer was cancelled.`);
     }
     const target = changes.get(candidate.id);
     const importedItems = new Map(imported?.candidates.map((entry, index) => [entry.id, imported.documents[index]]));
@@ -178,7 +419,7 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity}) {
       const changedItem = state.items.get(id);
       const update = placementUpdate(changedItem, placement);
       if (importedItems.has(id)) foundry.utils.mergeObject(importedItems.get(id), update);
-      else {
+      else if (!duplicate) {
         const saved = changedItem.flags?.[ID]?.placement;
         if (!saved || "system.equipStatus" in update
           || Object.entries(update[placementPath]).some(([key, value]) => saved[key] !== value)) {
@@ -187,31 +428,23 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity}) {
       }
     }
     if (local && !updates.length) return target;
-    onPlanned?.(target);
+    if (onPlanned) {
+      const landing = [...changes].map(([id, placement]) => ({
+        item: id === candidate.id ? item : state.items.get(id), actor, target: placement
+      }));
+      onPlanned(target, landing);
+    }
 
     if (local) {
-      const updated = await actor.updateEmbeddedDocuments("Item", updates);
-      if (Array.isArray(updated) && updated.length !== updates.length) throw new Error(sbsI18n("swade-grid-inventory.UI.Theinventorymovecouldnotbe_e0db48c6c7"));
+      await savePlacements(actor, updates);
     } else if (transfer) {
-      const {documents, sourceIds} = imported;
-      const operations = [
-        {action: "create", documentName: "Item", parent: actor, data: documents, keepId: true, sgiTransfer: true},
-        partial
-          ? {action: "update", documentName: "Item", parent: origin, updates: [{_id: item.id, "system.quantity": available - quantity}]}
-          : {action: "delete", documentName: "Item", parent: origin, ids: sourceIds}
-      ];
-      if (updates.length) operations.push({action: "update", documentName: "Item", parent: actor, updates});
-      const result = await foundry.documents.modifyBatch(operations);
-      if (result.length !== operations.length
-        || result.some((entries, index) => entries.length !== (operations[index].data ?? operations[index].ids ?? operations[index].updates).length)) {
-        throw new Error(sbsI18n("swade-grid-inventory.UI.Foundrydidnotconfirmthefull_565fa15cf5"));
-      }
+      await transferItems(actor, origin, imported, updates, partial ? {item, available, remaining: available - quantity} : null);
     } else {
       const {documents} = imported;
       try {
         const created = await actor.createEmbeddedDocuments("Item", documents, {keepId: true, sgiTransfer: true});
         if (created.length !== documents.length) throw new Error(sbsI18n("swade-grid-inventory.UI.Couldnotadd_d62fe8dae6", {p0: (item.name)}));
-        if (updates.length) await actor.updateEmbeddedDocuments("Item", updates);
+        await savePlacements(actor, updates);
       } catch (error) {
         const ids = documents.map(data => data._id).filter(id => actor.items.has(id));
         if (ids.length) await actor.deleteEmbeddedDocuments("Item", ids);
@@ -225,11 +458,54 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity}) {
   });
 }
 
+async function transferItems(actor, origin, {documents, sourceIds}, updates, stack) {
+  const originals = stack ? [] : sourceIds.map(id => origin.items.get(id).toObject());
+  const restore = updates.map(({_id}) => restorePlacement(actor.items.get(_id)));
+  const failed = () => new Error(sbsI18n("swade-grid-inventory.UI.Foundrydidnotconfirmthefull_565fa15cf5"));
+  let appliedUpdates = false;
+  let removing = false;
+  try {
+    await actor.createEmbeddedDocuments("Item", documents, {keepId: true, sgiTransfer: true});
+    if (documents.some(data => !actor.items.get(data._id))) throw failed();
+    if (updates.length) {
+      appliedUpdates = true;
+      const updated = await actor.updateEmbeddedDocuments("Item", updates, {sgiBulkValidated: true});
+      if (updated.length !== updates.length) throw failed();
+    }
+    if (stack) {
+      const current = origin.items.get(stack.item.id);
+      if (current?.system.quantity !== stack.available) throw failed();
+      await origin.updateEmbeddedDocuments("Item", [{_id: current.id, "system.quantity": stack.remaining}]);
+      if (origin.items.get(current.id)?.system.quantity !== stack.remaining) throw failed();
+    } else {
+      if (originals.some(data => {
+        const source = origin.items.get(data._id);
+        return !source || source._stats?.modifiedTime !== data._stats?.modifiedTime;
+      })) throw failed();
+      removing = true;
+      await origin.deleteEmbeddedDocuments("Item", sourceIds);
+      if (sourceIds.some(id => origin.items.get(id))) throw failed();
+    }
+  } catch (error) {
+    if (stack) {
+      // A rejected or superseded quantity write leaves the source stack intact.
+      // Only keep the destination copy if the source really lost the transferred quantity.
+      if (origin.items.get(stack.item.id)?.system.quantity === stack.remaining) throw error;
+    } else if (removing) {
+      const missing = originals.filter(data => !origin.items.get(data._id));
+      if (missing.length) await origin.createEmbeddedDocuments("Item", missing, {keepId: true, sgiTransfer: true});
+      if (originals.some(data => !origin.items.get(data._id))) throw error;
+    }
+    const copies = documents.map(data => data._id).filter(id => actor.items.get(id));
+    if (copies.length) await actor.deleteEmbeddedDocuments("Item", copies);
+    if (appliedUpdates) await actor.updateEmbeddedDocuments("Item", restore, {sgiBulkValidated: true});
+    throw error;
+  }
+}
+
 export function equip(actor, itemId, slot, onPlanned) {
-  return move(actor, {id: itemId}, (state, current) => ({
-    kind: "slot", slot, rotated: rotation(state, current),
-    twoHands: HANDS.includes(slot) && !!state.placements.get(current.id)?.twoHands
-  }), {owned: true, onPlanned});
+  return move(actor, {id: itemId}, (state, current) =>
+    equipmentPlacement(current, slot, rotation(state, current), state.placements.get(current.id)), {owned: true, onPlanned});
 }
 
 export function toggleEquip(actor, item, onPlanned) {
@@ -256,12 +532,28 @@ export function stow(actor, item, preferredRotation, onPlanned) {
 export function rotate(actor, item) {
   return move(actor, item, (state, current) => ({
     ...(state.placements.get(current.id) ?? {kind: state.stored.has(current.id) ? "stored" : "loose"}),
-    rotated: !rotation(state, current)
+    rotated: turnItem(rotation(state, current), 1)
   }));
 }
 
 export function store(actor, item) {
   return move(actor, item, (state, current) => ({kind: "stored", rotated: rotation(state, current)}));
+}
+
+export async function storeHeldItems(actor) {
+  const slots = inventory(actor).slots;
+  const held = actor.items.filter(item => {
+    if (!isGear(item) || isNaturalWeapon(item)) return false;
+    const placement = readPlacement(item, slots);
+    return placement?.kind === "slot" && HANDS.includes(placement.slot);
+  });
+  const dropped = [];
+  for (const item of held) {
+    try {
+      if ((await store(actor, item))?.kind === "stored") dropped.push(item.name);
+    } catch (error) { warn(error); }
+  }
+  return dropped;
 }
 
 export function retrieve(actor, item, preferredRotation, onPlanned) {
@@ -281,7 +573,23 @@ export function grip(actor, item) {
 
 export function canSplit(item) {
   const quantity = item.system?.quantity;
-  return item.type !== CONTAINER && Number.isSafeInteger(quantity) && quantity > 1;
+  return item.type !== CONTAINER && Number.isSafeInteger(quantity) && quantity > 1 && !hasInventoryContents(item);
+}
+
+export async function duplicateItem(actor, item) {
+  const target = await moveItem(actor, item, (state, copy) => {
+    const original = state.items.get(item.id);
+    const rotated = rotation(state, original);
+    const parent = inventoryParent(state, item.id);
+    const fit = parent && findSpace(state, copy, rotated, parent.id);
+    if (fit) return fit;
+    if (isPartyStorage(actor)) {
+      throw new Error(sbsI18n("swade-grid-inventory.UI.Nospaceforinthiscontainer_665a2356f0", {p0: original.name}));
+    }
+    return {kind: state.stored.has(item.id) ? "stored" : "loose", rotated};
+  }, {owned: false, duplicate: true});
+  if (target.kind === "grid") void playSound(item, "place");
+  return target;
 }
 
 function chooseSplitAmount(item) {
@@ -343,7 +651,7 @@ export async function splitStack(actor, source) {
     }
     let created;
     try {
-      [created] = await actor.createEmbeddedDocuments("Item", [data], {keepId: true});
+      [created] = await actor.createEmbeddedDocuments("Item", [data], {keepId: true, sgiTransfer: true});
       if (!created) throw new Error(sbsI18n("swade-grid-inventory.UI.Thesplitstackcouldnotbe_99485e2efb"));
     } catch (error) {
       const current = actor.items.get(original.id);
@@ -356,7 +664,7 @@ export async function splitStack(actor, source) {
   });
 }
 
-export async function remove(actor, item) {
+export async function remove(actor, item, onPlanned) {
   const yes = await foundry.applications.api.DialogV2.confirm({
     classes: ["sbs-standard-swade-sheet"],
     window: {title: sbsI18n("swade-grid-inventory.UI.Remove_95fe37ef03", {p0: (item.name)})},
@@ -366,8 +674,12 @@ export async function remove(actor, item) {
   await serialize(actor, async () => {
     const current = actor.items.get(item.id);
     if (!current) return;
-    if (occupiedChildren(inventory(actor), current)) throw new Error(sbsI18n("swade-grid-inventory.UI.Emptybeforeremovingit_cda415fbac", {p0: (current.name)}));
+    const state = inventory(actor);
+    const contents = childrenToCopy(state).get(current.id)?.some(({placement}) => placement.kind !== "combat-mount");
+    if (contents) throw new Error(sbsI18n("swade-grid-inventory.UI.Emptybeforeremovingit_cda415fbac", {p0: (current.name)}));
+    onPlanned?.(current);
     await current.delete();
+    if (actor.items.get(item.id)) throw new Error(sbsI18n("swade-grid-inventory.UI.ItemDeletionFailed"));
   });
 }
 
@@ -377,6 +689,8 @@ export function checkConfiguration(actor, slots, edited) {
   const changes = original.grids.get(edited?.id)?.list && settings(edited).container?.layout !== "list"
     ? fitListContents(items, slots, original, edited.id) : new Map();
   const next = buildState(items, slots, changes);
+  const capacityError = original.bulk ? bulkContainerError(original, next) : weightContainerError(original, next, true);
+  if (capacityError) throw new Error(capacityError);
   for (const id of original.placements.keys()) {
     if (!next.placements.has(id)) throw new Error(sbsI18n("swade-grid-inventory.UI.Movebeforechangingthisconfiguration_0a50825d5c", {p0: (original.items.get(id).name)}));
     if (original.placements.get(id).twoHands && !HANDS.every(hand => next.slots.has(hand))) {

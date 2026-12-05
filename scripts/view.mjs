@@ -1,21 +1,28 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {CONTAINER, DEFAULT_SLOTS, ID, MONEY, containerQuantities, contentsWeight, dimensions, loadedWeight, matchesInventoryQuery, settings, slotOccupant} from "./model.mjs";
+import {bulkLimits, bulkTotals, formatBulk, wholeBulk} from "./bulk.mjs";
+import {CONTAINER, ID, MONEY, baseSlots, buildState, containerQuantities, contentsWeight, dimensions, inventorySearchTerms, inventorySearchText, loadedWeight, paperDollConfiguration, settings, slotOccupant, storageProfile} from "./model.mjs";
 import {inventory, rotation, warn} from "./actions.mjs";
 import {createItem, editPaperDoll, isPaperDollOpen, paperDoll, paintDoll} from "./config.mjs";
 import {bindInventory} from "./interactions.mjs";
 import {tooltipCharges} from "./item-use.mjs";
 import {CELL, packGrids} from "./board.mjs";
 import {displayedShape, shapeCells} from "./container-shape.mjs";
-import {slotOrder, slotPosition} from "./slot-layout.mjs";
+import {clipItemShape, itemShape, renderItemRotation} from "./item-shape.mjs";
+import {footprintOutlineMasks, shapeTierFrame} from "./footprint-tier.mjs";
+import {SLOT_ROWS, slotCells, slotOrder, slotPosition} from "./slot-layout.mjs";
 
 const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
-const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 3});
+const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 3}).format;
 const unit = () => game.settings.get("swade", "weightUnit") === "imperial" ? "lb" : "kg";
+const loadLabel = (state, item) => state.bulk ? formatBulk(bulkTotals(state).loaded.get(item.id) ?? 0)
+  : `${number(loadedWeight(state, item))} ${unit()}`;
 const selectedTabs = new WeakMap();
 const searchQueries = new WeakMap();
+const carriedScroll = new WeakMap();
 const bindings = new WeakMap();
+const patternTemplates = new WeakMap();
 const pendingScroll = new WeakMap();
-const standardSlotIds = new Set(DEFAULT_SLOTS.map(slot => slot.id));
+const pendingSearchFocus = new WeakMap();
 const scrollViewport = ".sgi-board-viewport, .sgi-container-interior .sgi-container-list";
 
 export function readInventoryScroll(panel) {
@@ -25,7 +32,21 @@ export function readInventoryScroll(panel) {
 
 export function saveInventoryScroll(app) {
   const panel = app.element?.querySelector(".sgi-inventory-tab, .sgi-container-tab");
-  if (panel) pendingScroll.set(app, readInventoryScroll(panel));
+  if (panel?.clientWidth) pendingScroll.set(app, readInventoryScroll(panel));
+  const search = app.element?.querySelector(".sgi-inventory-search:focus");
+  if (search) pendingSearchFocus.set(app, {search, start: search.selectionStart, end: search.selectionEnd, direction: search.selectionDirection});
+  else pendingSearchFocus.delete(app);
+}
+
+function restoreSearchFocus(app, layout) {
+  const position = pendingSearchFocus.get(app);
+  pendingSearchFocus.delete(app);
+  if (!position) return;
+  const doc = layout.ownerDocument;
+  if (doc.activeElement !== doc.body && doc.activeElement !== position.search) return;
+  const input = layout.querySelector(".sgi-inventory-search");
+  input.focus({preventScroll: true});
+  input.setSelectionRange(position.start, position.end, position.direction);
 }
 
 export function takeInventoryScroll(app, panel) {
@@ -85,8 +106,13 @@ function renderCoatingIcons(tile, item) {
 export function refreshCoatingIcons(effect) {
   const item = effect.parent;
   if (item?.documentName !== "Item") return;
-  for (const tile of document.querySelectorAll(`[data-sgi-item-uuid="${CSS.escape(item.uuid)}"]`)) {
-    renderCoatingIcons(tile, item);
+  const documents = [document];
+  for (const {window} of foundry.applications.detached?.windows.values() ?? []) {
+    if (!window.closed) documents.push(window.document);
+  }
+  const selector = `[data-sgi-item-uuid="${CSS.escape(item.uuid)}"]`;
+  for (const doc of documents) {
+    for (const tile of doc.querySelectorAll(selector)) renderCoatingIcons(tile, item);
   }
 }
 
@@ -112,7 +138,7 @@ function itemTooltip(item, doc, rotated, containerName, weight, refresh = false)
   const type = game.i18n.localize(CONFIG.Item.typeLabels[item.type] ?? (item.type === MONEY ? sbsI18n("swade-grid-inventory.UI.Money_5ccc2e8715") : item.type));
   const system = item.system ?? {};
   const [width, height] = dimensions(item, rotated);
-  const stats = [[sbsI18n("swade-grid-inventory.UI.Size_1af8519073"), `${width} × ${height}`], [sbsI18n("swade-grid-inventory.UI.Quantity_822bab8d41"), system.quantity], [sbsI18n("swade-grid-inventory.UI.Weight_81d27ef6d5"), `${number(weight)} ${unit()}`]];
+  const stats = [[sbsI18n("swade-grid-inventory.UI.Size_1af8519073"), `${width} × ${height}`], [sbsI18n("swade-grid-inventory.UI.Quantity_822bab8d41"), system.quantity], [sbsI18n(globalThis.game.settings.get(ID, "bulkEnabled") ? "swade-grid-inventory.Bulk.Label" : "swade-grid-inventory.UI.Weight_81d27ef6d5"), weight]];
   if (item.type === "weapon") stats.push([sbsI18n("swade-grid-inventory.UI.Damage_0c874f581a"), system.damage], ["AP", system.ap], [sbsI18n("swade-grid-inventory.UI.Range_5de74a81b1"), system.range]);
   if (item.type === "armor") {
     stats.push([sbsI18n("swade-grid-inventory.UI.Armor_a592855d05"), system.armor], [sbsI18n("swade-grid-inventory.UI.Covers_3f8d88db58"), Object.keys(system.locations ?? {}).filter(part => system.locations[part]).join(", ")]);
@@ -126,8 +152,13 @@ function itemTooltip(item, doc, rotated, containerName, weight, refresh = false)
   const notes = plain.content.textContent.trim().replace(/\s+/g, " ");
   const name = node(doc, "strong", "", item.name);
   styleTier(item, {name});
+  const ammo = item.type === "weapon" && game.modules.get("swade-better-combat")?.api?.loadedAmmoInfo?.(item);
+  const ammoLabel = ammo && (ammo.rounds > 0
+    ? `${ammo.name ?? sbsI18n("swade-grid-inventory.UI.UntypedRounds")} · ${ammo.rounds}`
+    : sbsI18n("swade-grid-inventory.UI.Empty"));
   return `<div class="sgi-tooltip-content">
-    <div class="sgi-tooltip-heading">${name.outerHTML}<span>${escape(settings(item).customType || type)}</span></div>
+    <div class="sgi-tooltip-heading">${name.outerHTML}<span>${escape(settings(item).customType || type)}</span>
+    ${ammoLabel ? `<span class="sgi-tooltip-ammunition">${escape(ammoLabel)}</span>` : ""}</div>
     <dl>${stats.filter(([, value]) => value != null && value !== "").map(([label, value]) =>
       `<div><dt>${label}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>
     ${tooltipEffects(doc, item, refresh)}
@@ -141,17 +172,19 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   if (iconsOnly) {
     const icon = node(doc, "span", `sgi-item sgi-item-${variant} sgi-icons-only`);
     icon.setAttribute("aria-hidden", "true");
-    icon.classList.toggle("sgi-rotated", turned);
+    renderItemRotation(icon, turned);
     icon.append(image(doc, item.img, "sgi-item-art"));
     if (region) {
-      const [width, height] = dimensions(item, turned);
+      const shape = itemShape(settings(item), turned);
+      const {width, height} = shape;
+      if (shape.runs) clipItemShape(icon, shape);
       icon.style.gridArea = `${place.y - region.y + 1} / ${place.x - region.x + 1} / span ${height} / span ${width}`;
     }
     return icon;
   }
   const control = node(doc, "button", `sgi-item sgi-item-${variant}`);
   control.type = "button";
-  control.classList.toggle("sgi-rotated", turned);
+  renderItemRotation(control, turned);
   control.dataset.sgiItem = item.id;
   control.dataset.sgiItemUuid = item.uuid;
   if (editable) control.dataset.sgiDraggable = "";
@@ -160,7 +193,8 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   control.dataset.tooltipText = item.name;
   control.addEventListener("pointerenter", () => {
     const current = item.actor?.items.get(item.id) ?? item;
-    const html = itemTooltip(current, doc, turned, containerName, loadedWeight(state, current), true);
+    const live = current !== item && current.actor ? inventory(current.actor) : state;
+    const html = itemTooltip(current, doc, turned, containerName, loadLabel(live, current), true);
     if (html === control.dataset.tooltipHtml) return;
     control.dataset.tooltipHtml = html;
     if (game.tooltip.element === control) game.tooltip.activate(control);
@@ -168,13 +202,13 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   control.setAttribute("aria-label", item.name);
   const art = image(doc, item.img, "sgi-item-art");
   if (variant === "list") {
-    const weight = loadedWeight(state, item);
+    const weight = loadLabel(state, item);
     const icon = node(doc, "span", "sgi-item-icon");
     const name = node(doc, "span", "sgi-item-name", item.name);
     icon.append(art);
     control.append(icon, name,
       node(doc, "span", "sgi-list-quantity", number(item.system?.quantity ?? 1)),
-      node(doc, "span", "sgi-list-weight", `${number(weight)} ${unit()}`));
+      node(doc, "span", "sgi-list-weight", weight));
     styleTier(item, {icon, name});
   } else {
     control.append(art);
@@ -185,7 +219,16 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   if (variant === "grid") {
     if (item.type === CONTAINER) control.dataset.sgiStowIn = item.id;
     art.classList.toggle("sgi-fill-image", !!settings(item).fillImage);
-    const [width, height] = dimensions(item, turned);
+    const shape = itemShape(settings(item), turned);
+    const {width, height} = shape;
+    if (shape.runs) {
+      clipItemShape(control, shape);
+      shapeTierFrame(control, shape);
+      control.classList.add("sgi-shaped-item");
+      control.addEventListener("focus", () => {
+        control.style.setProperty("--sgi-focus-outline", footprintOutlineMasks(shape).thick);
+      }, {once: true});
+    }
     control.style.gridArea = `${place.y - region.y + 1} / ${place.x - region.x + 1} / span ${height} / span ${width}`;
   }
   renderCoatingIcons(control, item);
@@ -200,10 +243,18 @@ function slotTile(doc, slot, state, editable) {
   const surface = item ? tile(doc, item, state, editable, "slot") : button(doc, slot.label, null, null, true);
   const face = node(doc, "div", "sgi-slot-face");
   surface.classList.add("sgi-slot-surface");
+  const replacement = !lock && slot.iconImage && slot.iconDisplay === "replace";
+  if (replacement) {
+    surface.classList.add("sgi-slot-icon-replace");
+    face.append(slotFrame(doc, slot.iconImage));
+  }
   face.append(surface);
-  if (!item) {
+  if (!item && !replacement) {
     if (lock || !slot.iconImage) surface.append(node(doc, "i", `fa-solid fa-${lock ? "lock" : slot.icon || "diamond"}`));
-    else surface.append(image(doc, slot.iconImage, "sgi-slot-icon"));
+    else {
+      surface.classList.toggle("sgi-slot-icon-fit", slot.iconDisplay === "fit");
+      surface.append(image(doc, slot.iconImage, "sgi-slot-icon"));
+    }
   }
   if (lock) {
     target.classList.add("sgi-slot-locked");
@@ -223,6 +274,50 @@ function slotTile(doc, slot, state, editable) {
   if (!lock && editable) label.dataset.sgiSlotPicker = slot.id;
   target.append(face, label);
   return target;
+}
+
+const slotFrameCrops = new Map();
+
+function slotFrame(doc, source) {
+  const frame = node(doc, "span", "sgi-slot-frame");
+  const art = image(doc, source, "sgi-slot-icon");
+  frame.append(art);
+  const path = art.src;
+  let crop = slotFrameCrops.get(path);
+  if (!crop) {
+    crop = art.decode().then(() => slotFrameCrop(art)).catch(() => null);
+    if (slotFrameCrops.size >= 64) slotFrameCrops.delete(slotFrameCrops.keys().next().value);
+    slotFrameCrops.set(path, crop);
+  }
+  void crop.then(style => { if (style) Object.assign(art.style, style); });
+  return frame;
+}
+
+function slotFrameCrop(art) {
+  // Sample the alpha bounds once per asset. Limit work for oversized uploads.
+  const sample = art.ownerDocument.createElement("canvas");
+  const scale = Math.min(1, 256 / Math.max(art.naturalWidth, art.naturalHeight));
+  const width = sample.width = Math.max(1, Math.round(art.naturalWidth * scale));
+  const height = sample.height = Math.max(1, Math.round(art.naturalHeight * scale));
+  const ctx = sample.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(art, 0, 0, width, height);
+  const {data} = ctx.getImageData(0, 0, width, height);
+  let left = width, top = height, right = 0, bottom = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!data[(y * width + x) * 4 + 3]) continue;
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + 1);
+      bottom = Math.max(bottom, y + 1);
+    }
+  }
+  const size = Math.min(right - left, bottom - top);
+  if (size <= 0 || (right - left === width && bottom - top === height)) return null;
+  const percent = 100 / size;
+  return {width: `${width * percent}%`, height: `${height * percent}%`,
+    left: `${50 - (left + right) * percent / 2}%`, top: `${50 - (top + bottom) * percent / 2}%`};
 }
 
 export function renderAttachmentSlots(doc, item, state, editable) {
@@ -260,8 +355,19 @@ function renderDoll(doc, actor, state, editable) {
   stage.append(art);
   const extra = [];
   const attachments = new Map();
-  const groups = new Map((actor.flags?.[ID]?.slotGroups ?? []).map(group => [group.id, {group, slots: []}]));
-  for (const slot of state.slots.values()) {
+  const groups = new Map(paperDollConfiguration(actor).slotGroups.map(group => [group.id, {group, slots: []}]));
+  const slots = [...state.slots.values()];
+  const positioned = [...slotCells(slots.filter(slot => !slot.parent)).values()]
+    .sort((a, b) => a.row - b.row || a.column - b.column);
+  const onDoll = new Set(positioned);
+  stage.classList.toggle("sgi-stage-expanded", positioned.some(slot => slot.row > SLOT_ROWS));
+  for (const slot of positioned) {
+    const target = slotTile(doc, slot, state, editable);
+    target.style.gridArea = `${slot.row} / ${slot.column}`;
+    stage.append(target);
+  }
+  for (const slot of slots) {
+    if (onDoll.has(slot)) continue;
     const target = slotTile(doc, slot, state, editable);
     if (slot.parent) {
       const {id, name} = slot.parent;
@@ -269,9 +375,6 @@ function renderDoll(doc, actor, state, editable) {
       attachments.get(id).targets.push(target);
     } else if (groups.has(slot.group)) {
       groups.get(slot.group).slots.push({slot, target});
-    } else if (standardSlotIds.has(slot.id) && slotPosition(slot)) {
-      target.style.gridArea = `${slot.row} / ${slot.column}`;
-      stage.append(target);
     } else extra.push({key: `slot.${slot.id}`, definition: slot, targets: [target]});
   }
   for (const {group, slots} of groups.values()) {
@@ -302,8 +405,9 @@ function renderDoll(doc, actor, state, editable) {
 }
 
 export function containerQuantityLabels(state, id) {
+  const grid = state.grids.get(id);
+  if (!grid || (!grid.quantityLimit && !grid.quantityRules.length)) return [];
   const quantities = containerQuantities(state, id);
-  if (!quantities) return [];
   const lines = [`Items ${number(quantities.current)} / ${quantities.limit ? number(quantities.limit) : "∞"}`];
   if (quantities.rules.length > 1) {
     for (const rule of quantities.rules) lines.push(`${rule.match} ${number(rule.current)} / ${number(rule.limit)}`);
@@ -313,24 +417,20 @@ export function containerQuantityLabels(state, id) {
 
 function storageTooltip(storage, state) {
   const lines = [storage.item.name];
-  if (storage.limit) lines.push(`${number(contentsWeight(state, storage.item.id))} / ${number(storage.limit)} ${unit()}`);
+  if (storage.limit) lines.push(state.bulk
+    ? `${formatBulk(bulkTotals(state).contents.get(storage.item.id))} / ${formatBulk(storage.limit)} B`
+    : `${number(contentsWeight(state, storage.item.id))} / ${number(storage.limit)} ${unit()}`);
   lines.push(...containerQuantityLabels(state, storage.item.id));
   return lines.join(" · ");
 }
 
-export function renderGridSurface(doc, grid) {
-  const surface = node(doc, "div", "sgi-grid");
-  const region = displayedShape(grid);
-  surface.dataset.sgiGrid = grid.item.id;
-  surface.dataset.sgiGridLeft = region.x;
-  surface.dataset.sgiGridTop = region.y;
-  surface.setAttribute("aria-label", grid.item.name);
-  surface.style.setProperty("--sgi-columns", region.width);
-  surface.style.setProperty("--sgi-rows", region.height);
-  surface.style.setProperty("--sgi-container-color", grid.color);
-  if (region.pattern) {
-    surface.classList.add("sgi-pattern-grid");
-    const cells = doc.createDocumentFragment();
+function renderPatternCells(doc, region) {
+  let templates = patternTemplates.get(doc);
+  if (!templates) patternTemplates.set(doc, templates = new Map());
+  const key = `${region.x}:${region.y}:${region.pattern.join("/")}`;
+  let cells = templates.get(key);
+  if (!cells) {
+    cells = doc.createDocumentFragment();
     for (const {x, y} of shapeCells(region)) {
       const cell = node(doc, "span", "sgi-pattern-cell");
       cell.style.gridArea = `${y + 1} / ${x + 1}`;
@@ -342,14 +442,31 @@ export function renderGridSurface(doc, grid) {
       cell.classList.toggle("sgi-edge-left", region.pattern[y][x - 1] !== "#");
       cells.append(cell);
     }
-    surface.append(cells);
+    if (templates.size >= 6) templates.delete(templates.keys().next().value);
+    templates.set(key, cells);
+  }
+  return cells.cloneNode(true);
+}
+
+export function renderGridSurface(doc, grid, region = displayedShape(grid)) {
+  const surface = node(doc, "div", "sgi-grid");
+  surface.dataset.sgiGrid = grid.item.id;
+  surface.dataset.sgiGridLeft = region.x;
+  surface.dataset.sgiGridTop = region.y;
+  surface.setAttribute("aria-label", grid.item.name);
+  surface.style.setProperty("--sgi-columns", region.width);
+  surface.style.setProperty("--sgi-rows", region.height);
+  surface.style.setProperty("--sgi-container-color", grid.color);
+  if (region.pattern) {
+    surface.classList.add("sgi-pattern-grid");
+    surface.append(renderPatternCells(doc, region));
   }
   return surface;
 }
 
 export function renderGrid(doc, grid, entries, state, editable, iconsOnly = false, insideContainerSheet = false) {
-  const surface = renderGridSurface(doc, grid);
   const region = displayedShape(grid);
+  const surface = renderGridSurface(doc, grid, region);
   if (!iconsOnly && !insideContainerSheet) surface.dataset.tooltipText = storageTooltip(grid, state);
   for (const {item} of entries) surface.append(tile(doc, item, state, editable, "grid", region, iconsOnly, insideContainerSheet));
   return surface;
@@ -372,11 +489,11 @@ function moneyBar(doc, actor, editable) {
   return bar;
 }
 
-function renderCarried(doc, state, editable) {
-  const storage = node(doc, "div", "sgi-storage-body");
+function renderCarried(storage, state, editable) {
+  const doc = storage.ownerDocument;
   if (!state.rootGrids.size) {
     storage.append(node(doc, "p", "hint", sbsI18n("swade-grid-inventory.UI.Nostorageequipped_158c2fe988")));
-    return storage;
+    return;
   }
   const grids = [...state.rootGrids.values()].filter(grid => !grid.list);
   if (grids.length) {
@@ -390,7 +507,6 @@ function renderCarried(doc, state, editable) {
   for (const list of state.rootGrids.values()) {
     if (list.list) storage.append(renderContainerList(doc, list, state, editable, true));
   }
-  return storage;
 }
 
 export function renderItemList(doc, state, items, editable, emptyText, insideContainerSheet = false, itemHeading = "Item") {
@@ -398,7 +514,7 @@ export function renderItemList(doc, state, items, editable, emptyText, insideCon
   const list = [...items];
   if (list.length) {
     const heading = node(doc, "div", "sgi-list-heading");
-    heading.append(node(doc, "span", "", itemHeading), node(doc, "span", "", sbsI18n("swade-grid-inventory.UI.Qty_a9be9c3e9a")), node(doc, "span", "", sbsI18n("swade-grid-inventory.UI.Weight_81d27ef6d5")));
+    heading.append(node(doc, "span", "", itemHeading), node(doc, "span", "", sbsI18n("swade-grid-inventory.UI.Qty_a9be9c3e9a")), node(doc, "span", "", sbsI18n(state.bulk ? "swade-grid-inventory.Bulk.Label" : "swade-grid-inventory.UI.Weight_81d27ef6d5")));
     const entries = node(doc, "ol", "sgi-list-rows");
     for (const item of list) {
       const row = node(doc, "li");
@@ -433,18 +549,26 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   const tabs = node(doc, "nav", "sgi-storage-tabs");
   tabs.setAttribute("role", "tablist");
   tabs.setAttribute("aria-label", sbsI18n("swade-grid-inventory.UI.Inventorylocation_5f3d8439c2"));
-  const carried = renderCarried(doc, state, editable);
+  const carried = node(doc, "div", "sgi-storage-body");
+  let board;
   const unplacedItems = [...state.items.values()].filter(item => !state.placements.has(item.id) && !state.stored.has(item.id));
-  const unplaced = renderItemList(doc, state, unplacedItems, editable, sbsI18n("swade-grid-inventory.UI.Nounplaceditems_5a5a84d03b"));
+  const unplaced = node(doc, "section", "sgi-storage-body");
   const stored = node(doc, "section", "sgi-storage-body sgi-other-items");
-  if (state.naturalWeapons.size) {
-    const natural = node(doc, "section", "sgi-natural-weapons");
-    natural.append(renderItemList(doc, state, state.naturalWeapons.values(), editable, "", false,
-      sbsI18n("swade-grid-inventory.UI.NaturalWeapons")));
-    stored.append(natural);
-  }
-  stored.append(renderItemList(doc, state, state.stored.values(), editable,
-    state.naturalWeapons.size ? "" : sbsI18n("swade-grid-inventory.UI.Nostoreditems_a1d85cce17")));
+  const populate = {
+    carried: () => renderCarried(carried, state, editable),
+    unplaced: () => unplaced.append(renderItemList(doc, state, unplacedItems, editable,
+      sbsI18n("swade-grid-inventory.UI.Nounplaceditems_5a5a84d03b"))),
+    stored: () => {
+      if (state.naturalWeapons.size) {
+        const natural = node(doc, "section", "sgi-natural-weapons");
+        natural.append(renderItemList(doc, state, state.naturalWeapons.values(), editable, "", false,
+          sbsI18n("swade-grid-inventory.UI.NaturalWeapons")));
+        stored.append(natural);
+      }
+      stored.append(renderItemList(doc, state, state.stored.values(), editable,
+        state.naturalWeapons.size ? "" : sbsI18n("swade-grid-inventory.UI.Nostoreditems_a1d85cce17")));
+    }
+  };
   unplaced.dataset.sgiListLocation = "loose";
   stored.dataset.sgiListLocation = "stored";
   if (editable) {
@@ -492,15 +616,30 @@ function renderStorage(doc, app, actor, state, editable, summary) {
     views[key].tab.focus();
   });
   function select(key) {
+    if (selectedTabs.get(app) === "carried" && key !== "carried") {
+      const viewport = carried.querySelector(scrollViewport);
+      if (viewport?.clientWidth) carriedScroll.set(app, [viewport.scrollLeft, viewport.scrollTop]);
+    }
     selectedTabs.set(app, key);
     for (const [name, {tab, panel}] of Object.entries(views)) {
       const active = key === name;
+      if (active) filterPanel(name, inventorySearchTerms(search.value));
       tab.setAttribute("aria-selected", String(active));
       tab.tabIndex = active ? 0 : -1;
       panel.hidden = !active;
     }
+    if (key === "carried") mountBoard();
   }
-  if (editable && !actor.flags?.["swade-better-mounts-and-vehicles"]?.grid) {
+  function mountBoard() {
+    if (carried.hidden || !carried.isConnected) return;
+    board ??= observeBoard(carried, state);
+    const position = carriedScroll.get(app);
+    if (position) {
+      carriedScroll.delete(app);
+      carried.querySelector(scrollViewport)?.scrollTo(...position);
+    }
+  }
+  if (editable && !storageProfile(actor)?.grid) {
     const config = button(doc, sbsI18n("swade-grid-inventory.UI.Configurepaperdoll_fc23529e51"), sbsI18n("swade-grid-inventory.UI.usergear_4ec5e6731c"), () => editPaperDoll(actor, app, config), true);
     config.classList.add("sgi-configure-doll");
     config.setAttribute("aria-expanded", String(isPaperDollOpen(app)));
@@ -509,11 +648,12 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   toolbar.append(tabs);
   const tools = node(doc, "div", "sgi-toolbar-tools");
   if (editable) tools.append(button(doc, sbsI18n("swade-grid-inventory.UI.AddItem_054bcbbe57"), sbsI18n("swade-grid-inventory.UI.plus_383ef36928"), async () => {
-    if (await createItem(actor)) {
+    const showUnplaced = async () => {
       selectedTabs.set(app, "unplaced");
       searchQueries.delete(app);
-      await app.render();
-    }
+      if (app.rendered) await app.render();
+    };
+    if (await createItem(actor, showUnplaced)) await showUnplaced();
   }));
   const search = node(doc, "input", "sgi-inventory-search");
   search.type = "search";
@@ -526,6 +666,15 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   toolbar.append(tools);
   storage.append(toolbar);
   const money = moneyBar(doc, actor, editable);
+  if (state.bulk && actor.type === "character") {
+    summary ??= node(doc, "section");
+    let encumbrance = summary.querySelector(".encumbrance");
+    if (!encumbrance) { encumbrance = node(doc, "div", "encumbrance"); summary.append(encumbrance); }
+    const amount = bulkTotals(state).carried;
+    const limits = bulkLimits(actor);
+    encumbrance.textContent = `${sbsI18n("swade-grid-inventory.Bulk.Label")}: ${formatBulk(amount, true)} / E: ${limits.encumbered} / M: ${limits.maximum}`;
+    encumbrance.classList.toggle("sgi-bulk-overloaded", wholeBulk(amount) > limits.maximum);
+  }
   if (summary || money) {
     summary ??= node(doc, "section");
     summary.classList.add("sgi-inventory-summary");
@@ -535,24 +684,37 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   }
   storage.append(carried, unplaced, stored);
 
-  const results = [carried, unplaced, stored].map(panel => {
-    const tiles = [...panel.querySelectorAll("[data-sgi-item]")];
-    const empty = node(doc, "p", "hint sgi-search-empty", sbsI18n("swade-grid-inventory.UI.Nomatchingitems_7f406b7e22"));
-    panel.append(empty);
-    return {tiles, empty};
-  });
-  const filter = () => {
-    const query = search.value.trim();
-    searchQueries.set(app, search.value);
-    for (const {tiles, empty} of results) {
-      for (const tile of tiles) tile.hidden = !matchesInventoryQuery(state.items.get(tile.dataset.sgiItem), query);
-      empty.hidden = !query || !tiles.length || tiles.some(tile => !tile.hidden);
+  const results = new Map();
+  function filterPanel(key, terms) {
+    const panel = views[key].panel;
+    let result = results.get(key);
+    if (!result) {
+      populate[key]?.();
+      const tiles = [...panel.querySelectorAll("[data-sgi-item]")].map(tile => ({tile}));
+      const empty = node(doc, "p", "hint sgi-search-empty", sbsI18n("swade-grid-inventory.UI.Nomatchingitems_7f406b7e22"));
+      panel.append(empty);
+      result = {tiles, empty, filtered: false};
+      results.set(key, result);
     }
-  };
-  search.addEventListener("input", filter);
-  filter();
+    let matched = 0;
+    if (terms.length || result.filtered) {
+      for (const entry of result.tiles) {
+        const {tile} = entry;
+        if (terms.length) entry.text ??= inventorySearchText(state.items.get(tile.dataset.sgiItem));
+        const hidden = terms.length > 0 && !terms.every(term => entry.text.includes(term));
+        if (tile.hidden !== hidden) tile.hidden = hidden;
+        if (!hidden) matched++;
+      }
+    }
+    result.filtered = terms.length > 0;
+    result.empty.hidden = !result.filtered || !result.tiles.length || matched > 0;
+  }
+  search.addEventListener("input", () => {
+    searchQueries.set(app, search.value);
+    filterPanel(selectedTabs.get(app), inventorySearchTerms(search.value));
+  });
   select(selectedTabs.get(app) ?? "carried");
-  return storage;
+  return {storage, mountBoard, disconnect: () => board?.disconnect()};
 }
 
 function observeBoard(layout, state) {
@@ -583,14 +745,37 @@ export function closeInventory(app) {
   bindings.delete(app);
 }
 
+export function skipNativeGearRows() {
+  const CharacterSheet = game.swade?.sheets?.CharacterSheet;
+  const model = CharacterSheet?.PARTS?.sheet;
+  if (model?.template !== "systems/swade/templates/actors/character/sheet.hbs") return;
+  const render = CharacterSheet.prototype._renderHTML;
+  CharacterSheet.prototype._renderHTML = function (context, ...args) {
+    if (this.constructor !== CharacterSheet || this.actor.type !== "character"
+      || storageProfile(this.actor)?.grid || !context.itemTypes) return render.call(this, context, ...args);
+    // The native Gear list is hidden under the grid. Only omit its rows at the
+    // template boundary so other render hooks still receive the complete context.
+    const itemTypes = {...context.itemTypes, weapon: [], armor: [], shield: [], consumable: [], gear: []};
+    return render.call(this, {...context, itemTypes}, ...args);
+  };
+}
+
 export function renderInventory(app, root) {
   closeInventory(app);
   const actor = app.document;
-  if (actor?.flags?.["swade-better-mounts-and-vehicles"]?.grid) return;
+  if (storageProfile(actor)?.grid) return;
   if (actor?.documentName !== "Actor" || actor.type !== "character") return;
   const native = root.querySelector("[data-tab='inventory'] > section.inventory");
   if (!native) return;
   const tab = native.parentElement;
+  if (tab.matches(".tab[data-group]:not(.active)")) {
+    const observer = new tab.ownerDocument.defaultView.MutationObserver(() => {
+      if (tab.isConnected && tab.classList.contains("active")) renderInventory(app, root);
+    });
+    observer.observe(tab, {attributes: true, attributeFilter: ["class"]});
+    bindings.set(app, () => observer.disconnect());
+    return;
+  }
   const position = takeInventoryScroll(app, tab);
   const summary = tab.querySelector(":scope > section.flexrow:has(> .encumbrance), .sgi-inventory-summary:has(> .encumbrance)");
   tab.querySelector(".sgi-layout")?.remove();
@@ -603,33 +788,37 @@ export function renderInventory(app, root) {
   const layout = node(doc, "div", "sgi-layout");
   layout.dataset.tooltipClass = "sbs-standard-swade-sheet";
   const doll = renderDoll(doc, actor, state, editable);
-  layout.append(doll, renderStorage(doc, app, actor, state, editable, summary));
+  const carried = renderStorage(doc, app, actor, state, editable, summary);
+  layout.append(doll, carried.storage);
   native.before(layout);
-  const board = observeBoard(layout, state);
+  carried.mountBoard();
   restoreInventoryScroll(tab, position);
+  restoreSearchFocus(app, layout);
   const cleanup = bindInventory(layout, app, actor, state, editable);
   bindings.set(app, () => {
-    board?.disconnect();
+    carried.disconnect();
     cleanup?.();
   });
 }
 
 // Reuse the complete inventory, including placement, search, storage and item
 // controls, for actors whose equipment consists of container slots.
-export function renderContainerInventory(app, target) {
+export function renderContainerInventory(app, target, { includes } = {}) {
   closeInventory(app);
   target.querySelector(".sgi-layout")?.remove();
   const actor = app.document;
-  const state = inventory(actor);
+  const state = includes ? buildState(actor.items.contents.filter(includes), baseSlots(actor)) : inventory(actor);
   const editable = actor.isOwner && app.isEditable;
   const doc = target.ownerDocument;
   const layout = node(doc, "div", "sgi-layout sgi-container-inventory");
   layout.dataset.tooltipClass = "sbs-standard-swade-sheet";
   const slots = node(doc, "div", "sgi-container-slots");
   for (const slot of state.slots.values()) slots.append(slotTile(doc, slot, state, editable));
-  layout.append(slots, renderStorage(doc, app, actor, state, editable));
+  const carried = renderStorage(doc, app, actor, state, editable);
+  layout.append(slots, carried.storage);
   target.append(layout);
-  const board = observeBoard(layout, state);
+  carried.mountBoard();
+  restoreSearchFocus(app, layout);
   const cleanup = bindInventory(layout, app, actor, state, editable);
-  bindings.set(app, () => { board?.disconnect(); cleanup?.(); });
+  bindings.set(app, () => { carried.disconnect(); cleanup?.(); });
 }

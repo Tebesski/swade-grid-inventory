@@ -14,7 +14,8 @@ export function installHudInventory() {
     return itemRow.call(this, list, item, ...args);
   };
   hud.inventorySidebar = function (list, ...args) {
-    if (hasInventory(this.actor)) states.set(list, inventory(this.actor));
+    if (!hasInventory(this.actor)) return sidebar.call(this, list, ...args);
+    states.set(list, inventory(this.actor));
     try {
       const result = sidebar.call(this, list, ...args);
       for (const heading of list.querySelectorAll(":scope > header")) {

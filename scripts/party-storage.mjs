@@ -1,9 +1,9 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {inventory, move, prepareStorageItems, rotation, serialize} from "./actions.mjs";
+import {hasInventoryContents, inventory, move, prepareStorageItems, rotation, serialize} from "./actions.mjs";
 import {CELL} from "./board.mjs";
 import {activePickup} from "./drag.mjs";
 import {bindInventory} from "./interactions.mjs";
-import {CONTAINER, buildState, findSpace, hasInventory, inventoryParent, matchesFlag, occupiedChildren, registerStorageType, typesOf} from "./model.mjs";
+import {CONTAINER, buildState, findSpace, inventoryParent, matchesInventoryFlags, matchesType, registerStorageType} from "./model.mjs";
 import {node, renderContainerList, renderGrid} from "./view.mjs";
 
 function renderPartyStorage(target, app, actor, rootId, {editable, privateContents, iconsOnly}) {
@@ -45,13 +45,9 @@ async function getPartyDrop(event) {
   return {item, rotated: pickup?.rotated};
 }
 
-function hasContents(item) {
-  return hasInventory(item.actor) && occupiedChildren(inventory(item.actor), item);
-}
-
 function acceptsContainer(item, {types = [], flags = []}) {
-  return item.type === CONTAINER && (!types.length && !flags.length || types.includes("*")
-    || types.some(type => typesOf(item).includes(type)) || flags.some(flag => matchesFlag(item, flag)));
+  return item.type === CONTAINER && (!types.length && !flags.length || matchesType(item, types)
+    || matchesInventoryFlags(item, flags));
 }
 
 function recoverableItems(actor, rootId, includeRootContents) {
@@ -73,5 +69,5 @@ function creditPartyStorage(actor, rootId, credit) {
   return serialize(actor, () => credit(documents => prepareStorageItems(actor, rootId, documents)));
 }
 
-export const partyStorage = {CONTAINER, registerStorageType, acceptsContainer, getPartyDrop, hasContents, placeInPartyStorage,
+export const partyStorage = {CONTAINER, registerStorageType, acceptsContainer, getPartyDrop, hasContents: hasInventoryContents, placeInPartyStorage,
   creditPartyStorage, recoverableItems, renderPartyStorage, unplacePartyItem};

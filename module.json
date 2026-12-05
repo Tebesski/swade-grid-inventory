@@ -46,6 +46,11 @@
          "system": "swade"
       }
    ],
+   "packFolders": [{
+      "name": "SWADE Better",
+      "sorting": "a",
+      "folders": [{"name": "Grid Inventory", "sorting": "a", "packs": ["containers"]}]
+   }],
    "url": "#{URL}#",
    "manifest": "#{MANIFEST}#",
    "download": "#{DOWNLOAD}#"

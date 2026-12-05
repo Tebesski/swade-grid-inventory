@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CONTAINER, DEFAULT_SLOTS, ID, MONEY, bestSlotPlacement, buildState, contentsWeight, equipStatus, equippedWeightOf, findSpace, isHudInventoryItem,
-  canEquipInSlot, containerQuantities, fitListContents, fitsSlot, gridDrop, gridError, loadedWeight, matchesInventoryQuery, planMove
+  canEquipInSlot, canRepositionInGrid, containerQuantities, fitListContents, fitsSlot, gridDrop, gridError, loadedWeight,
+  matchesInventoryQuery, planMove, repositionGridPair, swapPlacements
 } from "../scripts/model.mjs";
 import {packGrids} from "../scripts/board.mjs";
 import {cellKey, containerShape, displayedShape, serializeCells, shapeCells, traceCells} from "../scripts/container-shape.mjs";
-import {firstSlotPosition, placeLayoutEntry} from "../scripts/slot-layout.mjs";
-import {canSplit, checkQuantityUpdate, equip, move} from "../scripts/actions.mjs";
+import {firstSlotPosition, placeLayoutEntry, slotCells} from "../scripts/slot-layout.mjs";
+import {canSplit, checkQuantityUpdate, duplicateItem, equip, grip, move, rotate, rotation, trySwap} from "../scripts/actions.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "../scripts/transfers.mjs";
 import {soundPath} from "../scripts/sounds.mjs";
 
@@ -22,6 +23,105 @@ function bag(config = {}) {
   return item("bag", "gear", {config: {container: {enabled: true, width: 3, height: 2, ...config}},
     placement: slot("backpack")});
 }
+
+test("painted item footprints allow another item in the hole and rotate square shapes", () => {
+  const pack = bag({width: 2, height: 2, pattern: ["##", ".#"]});
+  const shape = item("shape", "gear", {config: {width: 2, height: 2, footprint: ["##", "#."]}});
+  const sameSize = findSpace(buildState([pack], DEFAULT_SLOTS), shape);
+  assert.deepEqual(sameSize, cell(pack.id, 0, 0, true));
+  assert.match(gridError(buildState([pack], DEFAULT_SLOTS), shape, cell(pack.id)), /unpainted cell/);
+
+  const solid = bag({width: 2, height: 2});
+  shape.flags[ID].placement = cell(solid.id);
+  const gem = item("gem", "gear", {placement: cell(solid.id, 1, 1)});
+  const other = item("other", "gear");
+  const state = buildState([solid, shape, gem], DEFAULT_SLOTS);
+  assert.equal(state.gridItems.get(solid.id).length, 2);
+  assert.match(gridError(state, other, cell(solid.id, 1, 1)), /occupied by gem/);
+  assert.match(gridError(state, shape, sameSize), /occupied by gem/);
+  assert.doesNotThrow(() => planMove([solid, shape, gem], DEFAULT_SLOTS, gem, {kind: "loose"}, state));
+});
+
+test("automatic placement and swaps can use either of the two new orientations", () => {
+  const shape = item("holster", "gear", {config: {width: 2, height: 3, footprint: ["##", "#.", "#."]}});
+  for (const [turn, pattern] of [[2, [".#", ".#", "##"]], [3, ["#..", "###"]]]) {
+    const pack = bag({pattern});
+    const state = buildState([pack], DEFAULT_SLOTS);
+    const placement = cell(pack.id, 0, 0, turn);
+    assert.deepEqual(findSpace(state, shape), placement);
+  }
+  const pack = bag({pattern: ["#..", "###"]});
+  const other = item("small", "gear", {placement: cell(pack.id)});
+  shape.flags[ID].placement = slot("main-hand");
+  const swap = swapPlacements(buildState([pack, shape, other], DEFAULT_SLOTS), DEFAULT_SLOTS, shape, other);
+  assert.deepEqual(swap.changes.get(shape.id), cell(pack.id, 0, 0, 3));
+});
+
+test("same-grid swaps match full planning without modifying the original occupancy", () => {
+  const pack = bag({width: 5, height: 3, limit: 10, quantityLimit: 5});
+  const shaped = item("shaped", "gear", {config: {width: 2, height: 2, footprint: ["##", "#."]},
+    system: {weight: 3}, placement: cell(pack.id)});
+  const small = item("small", "gear", {system: {weight: 2}, placement: cell(pack.id, 2, 0)});
+  const blocker = item("blocker", "gear", {placement: cell(pack.id, 3, 1)});
+  const items = [pack, shaped, small, blocker];
+  const state = buildState(items, DEFAULT_SLOTS);
+  const original = state.grids.get(pack.id).cells.slice();
+  for (const rotated of [false, true, 2, 3]) {
+    const full = swapPlacements(state, DEFAULT_SLOTS, shaped, small, rotated);
+    assert.deepEqual(repositionGridPair(state, shaped, small, rotated), full?.changes ?? null);
+    assert.deepEqual(state.grids.get(pack.id).cells, original);
+  }
+  const rejected = item("rejected", "gear", {placement: cell(pack.id)});
+  const conflict = buildState([...items, rejected], DEFAULT_SLOTS);
+  assert.equal(canRepositionInGrid(conflict, shaped, cell(pack.id, 1, 1)), false);
+  assert.equal(repositionGridPair(conflict, shaped, small), undefined);
+});
+
+test("occupied equipment slots swap only when both items are eligible", () => {
+  const sword = item("sword", "weapon", {placement: slot("main-hand")});
+  const dagger = item("dagger", "weapon", {placement: slot("off-hand")});
+  const state = buildState([sword, dagger], DEFAULT_SLOTS);
+  const plan = swapPlacements(state, DEFAULT_SLOTS, sword, dagger);
+  assert.equal(plan.next.occupants.get("main-hand"), dagger);
+  assert.equal(plan.next.occupants.get("off-hand"), sword);
+
+  const restricted = [{id: "gear-only", types: ["gear"]}, {id: "either", types: ["*"]}];
+  const gear = item("gear", "gear", {placement: slot("gear-only")});
+  dagger.flags[ID].placement = slot("either");
+  assert.equal(swapPlacements(buildState([gear, dagger], restricted), restricted, gear, dagger), null);
+});
+
+test("grid swaps vacate both footprints, can rotate to fit, and never displace a third item", () => {
+  const pack = bag({width: 3, height: 3, pattern: ["##.", ".#.", "..."], quantityLimit: 3});
+  const long = item("long", "gear", {config: {width: 2}, system: {quantity: 2}, placement: cell("bag")});
+  const short = item("short", "gear", {placement: cell("bag", 1, 1)});
+  assert.equal(swapPlacements(buildState([pack, long, short], DEFAULT_SLOTS), DEFAULT_SLOTS, long, short), null);
+
+  const right = item("right", CONTAINER, {config: {container: {width: 1, height: 2, quantityLimit: 2}}});
+  short.flags[ID].placement = cell("right");
+  let initial = buildState([pack, long, right, short], DEFAULT_SLOTS);
+  const plan = swapPlacements(initial, DEFAULT_SLOTS, long, short);
+  assert.deepEqual(plan.changes.get(long.id), cell("right", 0, 0, true));
+  assert.deepEqual(plan.changes.get(short.id), cell("bag"));
+  const filler = item("filler", "gear", {placement: cell("right", 0, 1)});
+  initial = buildState([pack, long, right, short, filler], DEFAULT_SLOTS);
+  assert.equal(swapPlacements(initial, DEFAULT_SLOTS, long, short), null);
+});
+
+test("a held item and a grid item swap in either direction when both replacements fit", () => {
+  const pack = bag({width: 1, height: 1, quantityLimit: 1});
+  const held = item("held", "weapon", {placement: slot("main-hand"), system: {equipStatus: 4}});
+  const potion = item("Potion of Heal", "consumable", {placement: cell("bag")});
+  const state = buildState([pack, held, potion], DEFAULT_SLOTS);
+  for (const [source, target] of [[held, potion], [potion, held]]) {
+    const plan = swapPlacements(state, DEFAULT_SLOTS, source, target);
+    assert.equal(plan.next.occupants.get("main-hand"), potion);
+    assert.deepEqual(plan.next.placements.get(held.id), cell("bag"));
+    assert.equal(equipStatus(held, plan.changes.get(held.id)), 1);
+  }
+  const restricted = bag({width: 1, height: 1, types: ["consumable"]});
+  assert.equal(swapPlacements(buildState([restricted, held, potion], DEFAULT_SLOTS), DEFAULT_SLOTS, held, potion), null);
+});
 
 test("two-handed grip stows the opposite hand at the first acceptable position", () => {
   const sword = item("sword", "weapon", {placement: slot("off-hand")});
@@ -64,6 +164,41 @@ test("container filters, footprints, and stack weights affect fit", () => {
   assert.match(gridError(state, coins, cell("bag")), /weight limit/);
   assert.match(gridError(state, tonic, cell("bag")), /extends beyond/);
   assert.equal(gridError(state, tonic, cell("bag", 0, 0, true)), "");
+});
+
+test("saved overweight contents stay accessible in any document order and can be unloaded", () => {
+  const outer = bag({limit: 4});
+  const inner = item("inner", CONTAINER, {config: {container: {factor: 0.5}}, placement: cell(outer.id)});
+  const heavy = item("heavy", "gear", {system: {weight: 10}, placement: cell(inner.id)});
+  const extra = item("extra", "gear", {system: {weight: 1}});
+  for (const items of [[outer, inner, heavy, extra], [outer, heavy, inner, extra]]) {
+    const state = buildState(items, DEFAULT_SLOTS);
+    assert.equal(contentsWeight(state, outer.id), 5);
+    assert.equal(state.gridItems.get(inner.id)[0].item, heavy);
+    assert.match(gridError(state, extra, cell(inner.id, 1)), /weight limit/);
+    assert.doesNotThrow(() => planMove(items, DEFAULT_SLOTS, heavy, cell(inner.id, 1), state));
+    assert.doesNotThrow(() => planMove(items, DEFAULT_SLOTS, heavy, {kind: "loose"}, state));
+  }
+});
+
+test("growing a stack in a nested container checks the additional weight against the outer limit", () => {
+  const outer = bag({limit: 4});
+  const inner = item("pouch", CONTAINER, {config: {container: {factor: 0.5}}, placement: cell(outer.id)});
+  const stack = item("stack", "gear", {placement: cell(inner.id), system: {quantity: 1, weight: 4}});
+  const items = [outer, inner, stack];
+  const originalUI = globalThis.ui;
+  const warnings = [];
+  globalThis.ui = {notifications: {warn: message => warnings.push(message)}};
+  try {
+    for (const type of ["character", "npc"]) {
+      stack.actor = {type, items: {contents: items}};
+      assert.equal(checkQuantityUpdate(stack, {"system.quantity": 2}), undefined);
+      assert.equal(checkQuantityUpdate(stack, {"system.quantity": 3}), false);
+      assert.match(warnings.pop(), /bag would exceed its weight limit/);
+    }
+  } finally {
+    globalThis.ui = originalUI;
+  }
 });
 
 test("portable containers keep their contents when worn, nested, or stored", () => {
@@ -246,16 +381,24 @@ test("blank sound flags provide per-action defaults after item and flag-specific
   assert.equal(soundPath(potion, "equip", rules), undefined);
 });
 
-test("sound actions fall through matching rules independently before using the general sound", () => {
+test("sound actions fall through matching rules independently before using their own default", () => {
   const money = item("notes", MONEY, {config: {tags: ["money", "paper"]}});
+  const stone = item("stone", "gear");
   const rules = [
     {flag: "#money", drag: "  ", equip: "money-equip.ogg", place: "money-place.ogg"},
-    {flag: "#paper", drag: "paper-drag.ogg", place: "paper-place.ogg"}
+    {flag: "#paper", drag: "paper-drag.ogg", place: "paper-place.ogg"},
+    {flag: "", equip: "all-equip.ogg"}
   ];
-  assert.equal(soundPath(money, "drag", rules, "general.ogg"), "paper-drag.ogg");
-  assert.equal(soundPath(money, "place", rules, "general.ogg"), "money-place.ogg");
-  assert.equal(soundPath(money, "equip", rules, "general.ogg"), "money-equip.ogg");
-  assert.equal(soundPath(item("stone", "gear"), "place", rules, "general.ogg"), "general.ogg");
+  const defaults = {drag: "default-drag*.ogg", equip: "default-equip.ogg", place: "default-place.ogg"};
+  assert.equal(soundPath(money, "drag", rules, defaults), "paper-drag.ogg");
+  assert.equal(soundPath(money, "place", rules, defaults), "money-place.ogg");
+  assert.equal(soundPath(money, "equip", rules, defaults), "money-equip.ogg");
+  assert.equal(soundPath(stone, "equip", rules, defaults), "all-equip.ogg");
+  for (const event of ["drag", "equip", "place"]) {
+    assert.equal(soundPath(stone, event, [], defaults), defaults[event]);
+    assert.equal(soundPath(stone, event, [], "general.ogg"), "general.ogg");
+  }
+  assert.equal(soundPath(stone, "equip", [], {drag: defaults.drag}), undefined);
 });
 
 test("equipping a stack by ID updates the original embedded item and preserves its quantity", async () => {
@@ -273,6 +416,7 @@ test("equipping a stack by ID updates the original embedded item and preserves i
       assert.deepEqual(updates.map(update => update._id), [coins.id]);
       assert.equal(Object.hasOwn(updates[0], "system.quantity"), false);
       coins.flags[ID].placement = updates[0][`flags.${ID}.placement`];
+      return [coins];
     },
     async createEmbeddedDocuments() {
       assert.fail("The picker must never create a new item.");
@@ -284,6 +428,29 @@ test("equipping a stack by ID updates the original embedded item and preserves i
   assert.equal(state.gridItems.get(pack.id).length, 0);
   assert.equal(coins.system.quantity, 4);
   await assert.rejects(equip(actor, "removed-item", "main-hand"), /cannot be added/);
+});
+
+test("a two-handed weapon defaults to both hands on equip and can change grip after equipping", async () => {
+  const weapon = item("greatsword", "weapon");
+  weapon.flags["swade-better-combat"] = {requiresTwoHands: true};
+  const items = new Map([[weapon.id, weapon]]);
+  items.contents = [weapon];
+  const actor = {
+    uuid: "Actor.grip", isOwner: true, type: "character", items,
+    async updateEmbeddedDocuments(_type, [update]) {
+      weapon.system.equipStatus = update["system.equipStatus"];
+      weapon.flags[ID].placement = update[`flags.${ID}.placement`];
+      return [weapon];
+    }
+  };
+  const state = buildState(items.contents, DEFAULT_SLOTS);
+  assert.equal(bestSlotPlacement(state, weapon, DEFAULT_SLOTS, false).twoHands, true);
+  await equip(actor, weapon.id, "main-hand");
+  assert.equal(weapon.system.equipStatus, 5);
+  await grip(actor, weapon);
+  assert.equal(weapon.system.equipStatus, 4);
+  await equip(actor, weapon.id, "off-hand");
+  assert.equal(weapon.system.equipStatus, 2);
 });
 
 test("the item menu can offer Split for stacks without offering it for containers", () => {
@@ -367,6 +534,25 @@ test("quantity totals replace the indexed contribution when an existing item's q
   assert.equal(totals.current, 10);
   assert.equal(totals.rules[0].current, 0);
   assert.equal(gridError(state, stack, cell("bag", 2)), "");
+});
+
+test("container filters and quantity caps both use Better Effects flags for document-backed candidates", () => {
+  const previous = globalThis.game;
+  const potion = item("potion", "gear");
+  const pack = bag({flags: ["potion"], quantityRules: [{kind: "flag", match: "potion", limit: 1}]});
+  const api = {getFlags: document => document === potion ? ["potion"] : [], normalizeFlag: name => name.toLowerCase()};
+  globalThis.game = {modules: new Map([["swade-better-effects", {api}]])};
+  try {
+    const state = buildState([pack], DEFAULT_SLOTS);
+    const candidate = {...potion, id: "candidate", flagSource: potion};
+    assert.equal(gridError(state, candidate, cell(pack.id)), "");
+    assert.match(gridError(state, {...candidate, system: {quantity: 2}}, cell(pack.id)), /at most 1 items matching potion/);
+    assert.match(gridError(state, item("junk", "gear"), cell(pack.id)), /does not accept/);
+    pack.flags[ID].item.container.flags = ["#potion"];
+    assert.match(gridError(buildState([pack], DEFAULT_SLOTS), candidate, cell(pack.id)), /does not accept/);
+  } finally {
+    globalThis.game = previous;
+  }
 });
 
 test("slot picker falls back to full validation when equipping could invalidate another placement", () => {
@@ -540,6 +726,19 @@ test("slot layout swaps occupied cells and supports compact group membership", (
   assert.equal(red.row, 2);
 });
 
+test("custom slots claim doll cells beyond the default rows without overlapping older saved positions", () => {
+  const shoulders = {kind: "slot", key: "shoulders", row: 2, column: 2};
+  const feet = {kind: "slot", key: "feet", row: 6, column: 2};
+  const spare = {kind: "slot", key: "spare", row: 2, column: 2};
+  const ring = {kind: "slot", key: "ring", row: 1, column: 1, group: "rings"};
+  const entries = [shoulders, feet, spare, ring];
+  assert.deepEqual([...slotCells(entries).values()], [shoulders, feet]);
+  placeLayoutEntry(entries, spare, {row: 6, column: 2});
+  assert.equal(feet.row, null);
+  assert.equal(feet.column, null);
+  assert.deepEqual([...slotCells(entries).values()], [shoulders, spare]);
+});
+
 test("inventory search matches names, types, and tags without case or accent sensitivity", () => {
   const potion = item("Élixir", "consumable", {config: {customType: "POTION", tags: ["healing"]}});
   assert.equal(matchesInventoryQuery(potion, "  ELIXIR potion healing  "), true);
@@ -582,7 +781,7 @@ test("painting and trimming preserve logical coordinates and legacy rectangles",
   assert.throws(() => serializeCells(new Set()), /at least one cell/);
 });
 
-test("cross-actor drops transfer stacks and loaded containers across character, NPC, grid and list inventories", async () => {
+test("inventory copies and transfers preserve stacks and loaded containers", async t => {
   const saved = {foundry: globalThis.foundry, game: globalThis.game, fromUuidSync: globalThis.fromUuidSync};
   let sequence = 0;
   const mergeObject = (target, update) => {
@@ -597,7 +796,18 @@ test("cross-actor drops transfer stacks and loaded containers across character, 
   const actor = type => {
     const items = new Map();
     Object.defineProperty(items, "contents", {get: () => [...items.values()]});
-    return {uuid: "Actor." + ++sequence, type, isOwner: true, items, system: {}};
+    return {uuid: "Actor." + ++sequence, type, isOwner: true, items, system: {},
+      async createEmbeddedDocuments(_type, data, options) {
+        const [created] = await foundry.documents.modifyBatch([{action: "create", parent: this, data, ...options}]);
+        return created;
+      },
+      async deleteEmbeddedDocuments(_type, ids) {
+        const [deleted] = await foundry.documents.modifyBatch([{action: "delete", parent: this, ids}]);
+        return deleted;
+      },
+      async updateEmbeddedDocuments(_type, updates) {
+        return updates.map(update => mergeObject(items.get(update._id), update));
+      }};
   };
   const add = (owner, doc) => {
     doc.actor = owner;
@@ -633,6 +843,97 @@ test("cross-actor drops transfer stacks and loaded containers across character, 
     }}
   };
   try {
+    await t.test("rotation saves all four orientations and retains a half turn when stored", async () => {
+      const hero = actor("character");
+      const pack = add(hero, bag({width: 3, height: 3}));
+      const shaped = add(hero, item("shaped", "gear", {
+        config: {width: 2, height: 3, footprint: ["##", "#.", "#."]}, placement: cell(pack.id)
+      }));
+      for (const turn of [true, 2, 3, false]) {
+        await rotate(hero, shaped);
+        assert.equal(shaped.flags[ID].placement.rotated, turn);
+      }
+      await move(hero, shaped, {kind: "stored", rotated: 2});
+      await rotate(hero, shaped);
+      assert.equal(shaped.flags[ID].placement.kind, "stored");
+      assert.equal(shaped.flags[ID].placement.rotated, 3);
+    });
+
+    await t.test("transferring a loaded bag ignores stale grid links from native equipment changes", async () => {
+      const source = actor("character"), target = actor("npc");
+      const pack = add(source, bag());
+      const weapon = add(source, item("equipped", "weapon", {
+        system: {equipStatus: 4}, placement: {...cell(pack.id, 0, 0, 3), equipStatus: 1}
+      }));
+      const stored = add(source, item("stored", "gear", {
+        system: {equipStatus: 0}, placement: {...cell(pack.id, 1), equipStatus: 1}
+      }));
+      const cargo = add(source, item("cargo", "gear", {placement: cell(pack.id, 2, 0, 2)}));
+      assert.equal(rotation(buildState(source.items.contents, DEFAULT_SLOTS), weapon), 3);
+      await move(target, pack, {kind: "loose"});
+      assert.equal(source.items.get(weapon.id), weapon);
+      assert.equal(source.items.get(stored.id), stored);
+      assert.equal(source.items.has(cargo.id), false);
+      const moved = target.items.contents.find(doc => doc.name === "cargo");
+      assert.equal(moved.flags[ID].placement.rotated, 2);
+      assert.equal(target.items.size, 2);
+    });
+
+    await t.test("a stack holding linked items must move as a whole", async () => {
+      const source = actor("npc"), target = actor("character");
+      const packageStack = add(source, item("pack", "gear", {
+        system: {quantity: 3}, config: {container: {enabled: true, width: 1, height: 1}}
+      }));
+      const misfit = add(source, item("large", "gear", {config: {width: 2}, placement: cell(packageStack.id)}));
+      assert.equal(canSplit(packageStack), false);
+      await assert.rejects(move(target, packageStack, {kind: "loose"}, {quantity: 1}), /must be moved as a whole/);
+      assert.equal(source.items.get(misfit.id), misfit);
+      assert.equal(source.items.get(packageStack.id).system.quantity, 3);
+      assert.equal(target.items.size, 0);
+    });
+
+    await t.test("Duplicate creates independent copies and preserves the original equipment and contents", async () => {
+      const hero = actor("character");
+      const pack = add(hero, bag({width: 2, height: 1}));
+      const stack = add(hero, item("potion", "gear", {system: {quantity: 4}, placement: cell(pack.id)}));
+      assert.deepEqual(await duplicateItem(hero, stack), cell(pack.id, 1));
+      assert.deepEqual(await duplicateItem(hero, stack), {kind: "loose", rotated: false});
+      assert.equal(stack.system.quantity, 4);
+      assert.deepEqual(stack.flags[ID].placement, cell(pack.id));
+      assert.deepEqual(hero.items.contents.filter(doc => doc.name === stack.name).map(doc => doc.system.quantity), [4, 4, 4]);
+
+      const before = new Set(hero.items.keys());
+      assert.deepEqual(await duplicateItem(hero, pack), {kind: "loose", rotated: false});
+      const state = buildState(hero.items.contents, DEFAULT_SLOTS);
+      const copiedPack = hero.items.contents.find(doc => doc.name === pack.name && !before.has(doc.id));
+      assert.equal(state.occupants.get("backpack"), pack);
+      assert.equal(state.gridItems.get(pack.id).length, 2);
+      const copiedContents = state.gridItems.get(copiedPack.id);
+      assert.equal(copiedContents.length, 2);
+      assert.ok(copiedContents.every(({item}) => !before.has(item.id) && item.system.quantity === 4));
+
+      const stored = add(hero, item("spare", "gear", {system: {equipStatus: 0}, placement: {kind: "stored"}}));
+      assert.deepEqual(await duplicateItem(hero, stored), {kind: "stored", rotated: false});
+      assert.equal(buildState(hero.items.contents, DEFAULT_SLOTS).stored.size, 2);
+    });
+
+    await t.test("Duplicate sends the copy to Unplaced if it would exceed the actor's Bulk limit", async () => {
+      const hero = actor("character");
+      const pack = add(hero, bag());
+      const load = add(hero, item("heavy", "gear", {config: {bulk: {value: "6"}}, placement: cell(pack.id)}));
+      const getSetting = game.settings.get;
+      game.settings.get = (_module, key) => key === "bulkEnabled";
+      try {
+        assert.deepEqual(await duplicateItem(hero, load), {kind: "loose", rotated: false});
+        const state = buildState(hero.items.contents, DEFAULT_SLOTS);
+        assert.equal(state.gridItems.get(pack.id).length, 1);
+        assert.equal(state.gridItems.get(pack.id)[0].item, load);
+        assert.equal(hero.items.contents.filter(doc => doc.name === load.name).length, 2);
+      } finally {
+        game.settings.get = getSetting;
+      }
+    });
+
     for (const from of ["character", "npc"]) for (const to of ["character", "npc"]) {
       for (const layout of ["grid", "list", "native"]) {
         const source = actor(from), destination = actor(to);
@@ -686,6 +987,107 @@ test("cross-actor drops transfer stacks and loaded containers across character, 
     assert.equal(hierarchy.gridItems.get(receivedNested.id)[0].item.system.quantity, 9);
     assert.equal(hierarchy.attachedItems.get(received.id)[0].name, "attachment");
 
+    await t.test("partial cross-actor creates and deletes leave the original loaded container intact", async () => {
+      const source = actor("npc"), destination = actor("character");
+      const pack = add(source, item("pack", CONTAINER));
+      add(source, item("cargo", "gear", {placement: cell(pack.id)}));
+      const create = destination.createEmbeddedDocuments;
+      destination.createEmbeddedDocuments = (type, data, options) => create.call(destination, type, data.slice(0, 1), options);
+      await assert.rejects(move(destination, pack, {kind: "loose"}), /did not confirm/);
+      assert.equal(source.items.size, 2);
+      assert.equal(destination.items.size, 0);
+
+      destination.createEmbeddedDocuments = create;
+      const remove = source.deleteEmbeddedDocuments;
+      source.deleteEmbeddedDocuments = (type, ids) => remove.call(source, type, ids.slice(0, 1));
+      await assert.rejects(move(destination, pack, {kind: "loose"}), /did not confirm/);
+      assert.equal(destination.items.size, 0);
+      const restored = buildState(source.items.contents, DEFAULT_SLOTS);
+      assert.equal(restored.gridItems.get(pack.id)[0].item.id, "cargo");
+    });
+
+    await t.test("a rejected stow rolls back the other half of an equipment change", async () => {
+      const hero = actor("character");
+      const pack = add(hero, bag());
+      const sword = add(hero, item("sword", "weapon", {system: {equipStatus: 4}, placement: slot("main-hand")}));
+      const dagger = add(hero, item("dagger", "weapon", {system: {equipStatus: 2}, placement: slot("off-hand")}));
+      const save = hero.updateEmbeddedDocuments;
+      let calls = 0;
+      hero.updateEmbeddedDocuments = (type, updates) => save.call(hero, type, ++calls === 1
+        ? updates.filter(update => update._id !== dagger.id) : updates);
+      await assert.rejects(move(hero, sword, slot("main-hand", true)), /could not be saved/);
+      const after = buildState(hero.items.contents, DEFAULT_SLOTS);
+      assert.equal(sword.system.equipStatus, 4);
+      assert.equal(dagger.system.equipStatus, 2);
+      assert.equal(after.occupants.get("main-hand"), sword);
+      assert.equal(after.occupants.get("off-hand"), dagger);
+      assert.equal(after.gridItems.get(pack.id).length, 0);
+    });
+
+    await t.test("unrelated transfers can finish while another inventory waits for a save", async () => {
+      const first = actor("character"), second = actor("character");
+      const third = actor("character"), fourth = actor("character");
+      const held = add(first, item("slow", "gear"));
+      const ready = add(third, item("fast", "gear"));
+      let release;
+      const delay = new Promise(resolve => { release = resolve; });
+      const create = second.createEmbeddedDocuments;
+      second.createEmbeddedDocuments = async (...args) => {
+        await delay;
+        return create.apply(second, args);
+      };
+      const slow = move(second, held, {kind: "loose"});
+      const fast = move(fourth, ready, {kind: "loose"});
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(fourth.items.size, 1);
+        assert.equal(second.items.size, 0);
+      } finally {
+        release();
+        await Promise.all([fast, slow]);
+      }
+    });
+
+    const swapSource = actor("character"), swapTarget = actor("npc");
+    add(swapSource, item("grid", CONTAINER, {config: {container: {width: 1, height: 1, quantityLimit: 4}}}));
+    add(swapTarget, item("list", CONTAINER, {config: {container: {layout: "list", quantityLimit: 4}}}));
+    const swapPack = add(swapSource, item("swap-pack", CONTAINER, {placement: cell("grid")}));
+    add(swapSource, item("inside", "gear", {placement: cell(swapPack.id), system: {quantity: 3}}));
+    const swapStack = add(swapTarget, item("swap-stack", "gear", {placement: cell("list"), system: {quantity: 4}}));
+    const originalBatch = foundry.documents.modifyBatch;
+    foundry.documents.modifyBatch = operations => originalBatch(operations[0].action === "create" && operations.length === 2
+      ? operations.slice(0, 1) : operations);
+    await assert.rejects(trySwap(swapTarget, swapPack, swapStack), /could not be copied/);
+    assert.equal(swapSource.items.get(swapPack.id), swapPack);
+    assert.equal(swapTarget.items.get(swapStack.id), swapStack);
+    assert.equal(swapTarget.items.size, 2);
+    foundry.documents.modifyBatch = operations => originalBatch(operations[0].action === "delete" && operations.length === 2
+      ? operations.slice(0, 1) : operations);
+    await assert.rejects(trySwap(swapTarget, swapPack, swapStack), /could not be removed/);
+    const restoredStack = swapTarget.items.get(swapStack.id);
+    assert.equal(restoredStack.system.quantity, 4);
+    assert.equal(swapSource.items.size, 3);
+    assert.equal(swapTarget.items.size, 2);
+    const swapRequests = [];
+    foundry.documents.modifyBatch = operations => {
+      swapRequests.push(operations);
+      return originalBatch(operations);
+    };
+    assert.equal((await trySwap(swapTarget, swapPack, restoredStack)).container, "list");
+    assert.equal(swapRequests.length, 2);
+    assert.ok(swapRequests[0].every(request => request.action === "create" && request.render === false && request.sgiSwapStaging));
+    assert.ok(swapRequests[1].every(request => request.action === "delete" && request.render !== false));
+    foundry.documents.modifyBatch = originalBatch;
+    assert.equal(swapSource.items.size, 2);
+    assert.equal(swapTarget.items.size, 3);
+    const swappedStack = buildState(swapSource.items.contents, DEFAULT_SLOTS).gridItems.get("grid")[0].item;
+    assert.equal(swappedStack.name, swapStack.name);
+    assert.equal(swappedStack.system.quantity, 4);
+    const swappedState = buildState(swapTarget.items.contents, DEFAULT_SLOTS);
+    const swappedPack = swappedState.gridItems.get("list")[0].item;
+    assert.equal(swappedPack.name, swapPack.name);
+    assert.equal(swappedState.gridItems.get(swappedPack.id)[0].item.system.quantity, 3);
+
     const blockedSource = actor("npc"), blockedTarget = actor("character");
     const stack = add(blockedSource, item("stack", "gear"));
     await assert.rejects(move(blockedTarget, stack, cell("missing")), /available container/);
@@ -700,10 +1102,11 @@ test("cross-actor drops transfer stacks and loaded containers across character, 
     const nativeSource = actor("character"), nativeTarget = actor("npc");
     const nativeItem = add(nativeSource, item("native", "weapon", {system: {quantity: 4}}));
     globalThis.fromUuidSync = () => nativeItem;
-    assert.equal(transferActorDrop(nativeTarget, {}, {type: "Item", uuid: "Actor.source.Item.native"}), false);
+    assert.equal(transferActorDrop(nativeTarget, {}, {type: "Item", uuid: "Actor.source.Item.native", sgiRotation: 3}), false);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(nativeSource.items.size, 0);
     assert.equal(nativeTarget.items.size, 1);
+    assert.equal(nativeTarget.items.contents[0].flags[ID].placement.rotated, 3);
     assert.equal(transferActorDrop(nativeTarget, {}, {type: "Item", uuid: "Actor.source.Item.native", sgiPlacement: true}), undefined);
     assert.equal(transferActorDrop(nativeTarget, {}, {type: "Item", uuid: "Compendium.items.Item.native"}), undefined);
   } finally {

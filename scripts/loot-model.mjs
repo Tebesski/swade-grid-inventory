@@ -1,17 +1,25 @@
-import {CONTAINER, ID, baseSlots, buildState, inventoryParent, isGear, isNaturalWeapon, settings} from "./model.mjs";
+import {CONTAINER, ID, baseSlots, buildState, inventoryParent, isNaturalWeapon, settings} from "./model.mjs";
 
 export const SEARCH_MS = 1000;
 export const MIN_SEARCH_MS = 650;
 export const MAX_SEARCH_MS = 1800;
+const lootScopes = new WeakMap();
 
 export function isLootContainer(item) {
   return item.type === CONTAINER || !!settings(item).container?.enabled || !!settings(item).slots?.length;
 }
 
 export function lootItems(actor, container = null, state = buildState([...actor.items], baseSlots(actor))) {
-  return [...actor.items].filter(item => isGear(item) && !isNaturalWeapon(item))
-    .filter(item => (inventoryParent(state, item.id)?.id ?? null) === container)
-    .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id.localeCompare(b.id));
+  let scopes = lootScopes.get(state);
+  if (!scopes) lootScopes.set(state, scopes = new Map());
+  if (!scopes.has(container)) {
+    const items = container === null
+      ? [...state.items.values()].filter(item => !inventoryParent(state, item.id))
+      : [...(state.gridItems.get(container) ?? []).map(entry => entry.item), ...(state.attachedItems.get(container) ?? [])];
+    scopes.set(container, items.filter(item => !isNaturalWeapon(item))
+      .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id.localeCompare(b.id)));
+  }
+  return scopes.get(container);
 }
 
 export function isLootToken(token) {

@@ -1,0 +1,93 @@
+{
+  "items": [
+    {
+      "id": "zgZVTmOx61k9ZtAK",
+      "type": "swade-grid-inventory.container",
+      "name": "Backpack",
+      "system": {
+        "equipStatus": 1,
+        "weight": 3,
+        "quantity": 1
+      },
+      "flags": {
+        "swade-grid-inventory": {
+          "item": {
+            "width": 2,
+            "height": 3,
+            "fillImage": false,
+            "customType": "",
+            "slot": "",
+            "tags": [],
+            "sounds": {
+              "drag": "",
+              "equip": "",
+              "place": "",
+              "open": "",
+              "close": ""
+            },
+            "slots": [],
+            "container": {
+              "width": 5,
+              "height": 5,
+              "pattern": null,
+              "color": "#58a79c",
+              "limit": 0,
+              "types": [],
+              "flags": [],
+              "layout": "grid",
+              "factor": 0.5,
+              "visibility": "public",
+              "accessibility": "public",
+              "enabled": true
+            }
+          },
+          "placement": {
+            "kind": "slot",
+            "slot": "backpack",
+            "twoHands": false,
+            "container": null,
+            "x": null,
+            "y": null,
+            "rotated": false,
+            "equipStatus": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "BKMaiT8Yf40Sf72n",
+      "type": "armor",
+      "name": "League protective pads",
+      "system": {
+        "equipStatus": 1,
+        "weight": 0,
+        "quantity": 1,
+        "locations": {
+          "torso": true,
+          "head": true,
+          "arms": true,
+          "legs": true
+        }
+      },
+      "flags": {
+        "swade-grid-inventory": {
+          "placement": {
+            "kind": "grid",
+            "slot": null,
+            "twoHands": false,
+            "container": "zgZVTmOx61k9ZtAK",
+            "x": 1,
+            "y": 2,
+            "rotated": false,
+            "equipStatus": 1
+          },
+          "item": {
+            "bulk": {
+              "value": "2"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

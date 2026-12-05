@@ -1,5 +1,5 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {SLOT_COLUMNS, SLOT_ROWS, firstSlotPosition, placeLayoutEntry, slotOrder, slotPosition} from "./slot-layout.mjs";
+import {SLOT_COLUMNS, SLOT_ROWS, firstSlotPosition, placeLayoutEntry, slotCells, slotOrder} from "./slot-layout.mjs";
 
 const DRAG_TYPE = "application/x-sgi-layout";
 
@@ -92,8 +92,9 @@ export function bindSlotDesigner(root, initialGroups) {
   function draw() {
     const all = entries();
     const top = all.filter(entry => !entry.group);
-    const cells = new Map(top.filter(slotPosition).map(entry => [`${entry.row}:${entry.column}`, entry]));
-    const rows = Math.max(SLOT_ROWS - 1, ...top.map(entry => entry.row ?? 0)) + 1;
+    const cells = slotCells(top);
+    const placed = new Set(cells.values());
+    const rows = Math.max(SLOT_ROWS - 1, ...[...placed].map(entry => entry.row)) + 1;
     const surface = doc.createDocumentFragment();
     unpositioned.replaceChildren();
     for (let row = 1; row <= rows; row++) {
@@ -107,7 +108,7 @@ export function bindSlotDesigner(root, initialGroups) {
         surface.append(cell);
       }
     }
-    for (const entry of top.filter(entry => !slotPosition(entry))) unpositioned.append(tile(entry));
+    for (const entry of top) if (!placed.has(entry)) unpositioned.append(tile(entry));
     board.replaceChildren(art, surface);
 
     function tile(entry) {

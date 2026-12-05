@@ -1,24 +1,27 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {canConfigureItem, editItem, registerSettings} from "./config.mjs";
-import {button, closeInventory, refreshCoatingIcons, renderInventory, saveInventoryScroll} from "./view.mjs";
-import {installWeight, registerWeight, renderEquippedWeight} from "./weight.mjs";
+import {button, closeInventory, refreshCoatingIcons, renderInventory, saveInventoryScroll, skipNativeGearRows} from "./view.mjs";
+import {getBulkLoad, installWeight, registerWeight, renderEquippedWeight} from "./weight.mjs";
 import {ContainerSheet, closeContainerTab, refreshContainerSheets, registerContainers, renderContainerTab} from "./container-sheet.mjs";
 import {partyStorage} from "./party-storage.mjs";
-import {checkQuantityUpdate} from "./actions.mjs";
+import {bulkValue} from "./bulk.mjs";
+import {matchesFlag} from "./model.mjs";
+import {playSound} from "./sounds.mjs";
+import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
 import {renderNaturalWeapon} from "./natural-weapons.mjs";
 import {installHudInventory} from "./hud.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "./transfers.mjs";
 import {installLoot} from "./loot-ui.mjs";
 import {bindNpcContainerOpening, prepareNpcInventory, renderNpcInventorySettings} from "./npc-inventory.mjs";
-import {dropItemOnToken, installTokenDrops} from "./token-drops.mjs";
+import {dropItemOnToken, handleTokenGearDrop, installTokenDrops} from "./token-drops.mjs";
+import {openSlotPicker} from "./slot-picker.mjs";
 
 Hooks.once("init", () => {
   if (game.system.id !== "swade") return;
   registerSettings();
   registerWeight();
   registerContainers();
-  Hooks.on("dropCanvasData", dropItemOnToken);
-  game.modules.get("swade-grid-inventory").api = {partyStorage};
+  game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker};
 });
 
 Hooks.once("setup", () => { if (game.system.id === "swade") installWeight(); });
@@ -26,13 +29,19 @@ Hooks.once("setup", () => { if (game.system.id === "swade") installWeight(); });
 Hooks.once("ready", () => {
   if (game.system.id !== "swade") return;
   installHudInventory();
+  skipNativeGearRows();
   installLoot();
-  installTokenDrops();
+  if (!game.modules.get("swade-better-setting")?.api?.handlesTokenDrops) {
+    Hooks.on("dropCanvasData", dropItemOnToken);
+    installTokenDrops();
+  }
   Hooks.on("dropActorSheetData", transferActorDrop);
   Hooks.on("preCreateItem", preserveTransferPlacement);
   Hooks.on("preUpdateItem", checkQuantityUpdate);
-  for (const action of [sbsI18n("swade-grid-inventory.UI.createItem_2be87307d5"), sbsI18n("swade-grid-inventory.UI.updateItem_fc765ef48a"), sbsI18n("swade-grid-inventory.UI.deleteItem_0259ed622a")]) Hooks.on(action, refreshContainerSheets);
-  for (const action of [sbsI18n("swade-grid-inventory.UI.createActiveEffect_4607bdbb60"), sbsI18n("swade-grid-inventory.UI.updateActiveEffect_5ddfac034c"), sbsI18n("swade-grid-inventory.UI.deleteActiveEffect_1194b28b56")]) Hooks.on(action, refreshCoatingIcons);
+  Hooks.on("preUpdateItem", checkBulkPlacementUpdate);
+  Hooks.on("createItem", (item, options) => { if (!options?.sgiSwapStaging) refreshContainerSheets(item); });
+  for (const action of ["updateItem", "deleteItem"]) Hooks.on(action, refreshContainerSheets);
+  for (const action of ["createActiveEffect", "updateActiveEffect", "deleteActiveEffect"]) Hooks.on(action, refreshCoatingIcons);
   Hooks.on("closeApplicationV2", closeInventory);
   Hooks.on("closeApplicationV2", closeContainerTab);
   Hooks.on("preRenderApplicationV2", saveInventoryScroll);

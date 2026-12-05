@@ -1,5 +1,5 @@
 import {ID, isGear, hasInventory} from "./model.mjs";
-import {belongsTo, move, warn} from "./actions.mjs";
+import {belongsTo, move, rotation, warn} from "./actions.mjs";
 
 export function preserveTransferPlacement(item, data, options) {
   if (!options.sgiTransfer) return;
@@ -15,6 +15,6 @@ export function transferActorDrop(actor, app, data) {
   if (!hasInventory(actor) && actor.type !== "npc") return;
   const item = fromUuidSync(data.uuid);
   if (!item?.actor || belongsTo(actor, item) || !isGear(item)) return;
-  void move(actor, item, {kind: "loose"}).catch(warn);
+  void move(actor, item, {kind: "loose", rotated: data.sgiRotation ?? rotation(null, item)}).catch(warn);
   return false;
 }

@@ -6,15 +6,19 @@ import {
    EVENTS,
    ID,
    MONEY,
+   PAPER_DOLL_DEFAULT,
    baseSlots,
-   gridSize,
    hasInventory,
+   paperDollConfiguration,
    settings,
    splitList,
 } from "./model.mjs"
 import { checkConfiguration, serialize, warn } from "./actions.mjs"
 import { bindContainerPainter, containerPainter } from "./container-painter.mjs"
+import { bindItemShapeEditor, itemShapeEditor } from "./item-shape-editor.mjs"
 import { containerShape } from "./container-shape.mjs"
+import {bulkCapacity, capitalizeLightBulk, bulkEnabled, bulkReductionMode, bulkValue, parseBulk} from "./bulk.mjs"
+import { normalizeSoundDefaults } from "./sounds.mjs"
 import {
    bindSlotDesigner,
    collectSlotGroups,
@@ -48,7 +52,7 @@ const formData = (button) => new FormData(button.form)
 const dollEditors = new WeakMap()
 
 export function paperDoll(actor) {
-   const data = actor.flags?.[ID]?.paperDoll ?? {}
+   const data = paperDollConfiguration(actor).paperDoll ?? {}
    return {
       image: data.image || DOLL,
       x: Number(data.x) || 0,
@@ -131,17 +135,19 @@ function slotRow(definition = {}) {
       types = [],
       icon = sbsI18n("swade-grid-inventory.UI.diamond_81c9d6128b"),
       iconImage = "",
+      iconDisplay = "default",
       group = "",
    } = definition
    return `<div class="sgi-setting-row" data-slot-id="${escape(id)}"
-    data-sgi-slot-key="${escape(id || foundry.utils.randomID())}" data-sgi-group="${escape(group)}" ${layoutAttributes(definition)}>
-    <input class="slot-id" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" value="${escape(id)}" ${id ? "readonly" : ""}>
-    <input class="slot-label" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Slotlabel_a7e09c7269")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Displayname_2b7f6a84de")}" value="${escape(label)}" required>
-    <input class="slot-types" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Acceptedtypesorflags_0762021399")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Anyitem_71723b9111")}" value="${escape(types.join(", "))}">
+    data-sgi-slot-key="${escape(id || foundry.utils.randomID())}" data-sgi-group="${escape(group)}" data-sgi-icon-display="${escape(iconDisplay)}" ${layoutAttributes(definition)}>
+    <input type="text" class="slot-id" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" value="${escape(id)}" ${id ? "readonly" : ""}>
+    <input type="text" class="slot-label" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Slotlabel_a7e09c7269")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Displayname_2b7f6a84de")}" value="${escape(label)}" required>
+    <input type="text" class="slot-types" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Acceptedtypesorflags_0762021399")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Anyitem_71723b9111")}" value="${escape(types.join(", "))}">
     <input class="slot-icon" type="hidden" value="${escape(iconImage)}">
     <button type="button" class="icon sgi-slot-icon-picker" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Choosesloticon_868bde72af")}" data-tooltip-text="${sbsI18nAttribute("swade-grid-inventory.UI.Choosesloticon_868bde72af")}">
       ${iconImage ? `<img src="${escape(iconImage)}" alt="">` : `<i class="fa-solid fa-${escape(icon)}"></i>`}
     </button>
+    <button type="button" class="icon sgi-slot-options" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.SlotSettings")}" data-tooltip-text="${sbsI18nAttribute("swade-grid-inventory.UI.SlotSettings")}"><i class="fa-solid fa-gear"></i></button>
     <button type="button" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Removeslot_8c09755dcb")}" class="icon sgi-remove"><i class="fa-solid fa-xmark"></i></button>
   </div>`
 }
@@ -171,6 +177,8 @@ function bindRows(editor, row, redraw = () => {}) {
          redraw()
       }
       const icon = event.target.closest(".sgi-slot-icon-picker")
+      const options = event.target.closest(".sgi-slot-options")
+      if (options) void editSlotOptions(options.closest(".sgi-setting-row"))
       if (icon) {
          const field = icon
             .closest(".sgi-setting-row")
@@ -191,6 +199,25 @@ function bindRows(editor, row, redraw = () => {}) {
             window: { windowId: icon.ownerDocument.defaultView.id },
          })
       }
+   })
+}
+
+function editSlotOptions(row) {
+   const prefix = "swade-grid-inventory.UI."
+   const choices = [
+      ["default", "SlotIconDefault"],
+      ["fit", "SlotIconFit"],
+      ["replace", "SlotIconReplace"],
+   ]
+   const current = row.dataset.sgiIconDisplay
+   return editDialog(sbsI18n(prefix + "SlotSettings"), `<label>
+      <span>${sbsI18n(prefix + "SlotIconDisplay")}</span>
+      <select name="iconDisplay">
+         ${choices.map(([value, key]) => `<option value="${value}" ${value === current ? "selected" : ""}>${sbsI18n(prefix + key)}</option>`).join("")}
+      </select>
+   </label>`, {
+      width: 350,
+      save: values => { row.dataset.sgiIconDisplay = values.get("iconDisplay") },
    })
 }
 
@@ -228,6 +255,7 @@ function collectSlots(editor, existing = [], saveLayout = false) {
          label,
          types,
          iconImage,
+         iconDisplay: row.dataset.sgiIconDisplay,
       }
    })
 }
@@ -261,118 +289,15 @@ export function isPaperDollOpen(app) {
 export async function editPaperDoll(actor, app, anchor) {
    const open = dollEditors.get(app)
    if (open) return open.close()
-   const data = paperDoll(actor)
-   const slots = baseSlots(actor)
-   const content = `<div class="sgi-config"><div class="sgi-doll-designer">
-  <fieldset>
-    <legend>${sbsI18n("swade-grid-inventory.UI.Paperdollimage_cdd07c3225")}</legend>
-    ${file("Image", "image", "image", data.image)}
-    <div class="sgi-image-preview" tabindex="0" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollpositionandscale_00d7bc558f")}"
-      data-tooltip-text="${sbsI18nAttribute("swade-grid-inventory.UI.DragtomoveScrolltoscale_b39d24d223")}"><img alt="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollpreview_b44d11f765")}" draggable="false"></div>
-  </fieldset>
-  <fieldset class="sgi-slot-designer">
-    <legend>${sbsI18n("swade-grid-inventory.UI.Slotlayout_bbf8c79ab5")}</legend>
-    <p class="hint">${sbsI18n("swade-grid-inventory.UI.Dragstandardslotstopositionthem_3e3a3bfb1f")}</p>
-    <div class="sgi-designer-board" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollslotlayout_ecba8f3508")}">
-      <div class="sgi-doll-art"><img class="sgi-designer-art" alt="" draggable="false"></div>
-    </div>
-    <div class="sgi-designer-tray">
-      <span>${sbsI18n("swade-grid-inventory.UI.Unpositioned_04c02b2905")}</span>
-      <div class="sgi-designer-unpositioned"></div>
-    </div>
-  </fieldset>
-  </div>
-  <fieldset class="sgi-designer-groups">
-    <legend>${sbsI18n("swade-grid-inventory.UI.Slotgroups_89124e689a")}</legend>
-    <div class="sgi-designer-group-list"></div>
-    <button type="button" class="sgi-add-group"><i class="fa-solid fa-plus"></i> ${sbsI18n("swade-grid-inventory.UI.Addslotgroup_d4be31fe43")}</button>
-  </fieldset>
-  ${slotsEditor(slots, sbsI18n("swade-grid-inventory.UI.Equipmentslots_6e79bc0fa3"), sbsI18n("swade-grid-inventory.UI.Separatetypesandflagswithcommas_fcafb11a52"))}
-  <button type="button" class="sgi-reset-slots">${sbsI18n("swade-grid-inventory.UI.Restoredefaultslots_f5fe140492")}</button></div>`
    const rect = anchor.getBoundingClientRect()
    const available = anchor.ownerDocument.defaultView.innerWidth
-   const width = Math.min(670, available - 16)
+   const width = Math.min(690, available - 16)
    const right = available - rect.right - 10
    const left = rect.left - 10
-   const beside = Math.min(width, Math.max(right, left))
-   const position =
-      beside >= 410
-         ? {
-              width: beside,
-              left: right >= beside ? rect.right + 8 : rect.left - beside - 8,
-           }
-         : { width }
-   const dialog = new DialogV2({
-      classes: ["sgi-dialog", "sbs-standard-swade-sheet"],
-      window: {
-         title: sbsI18n(
-            "swade-grid-inventory.UI.ConfigurePaperDoll_f6da9366dd",
-         ),
-         resizable: true,
-      },
-      form: { closeOnSubmit: false },
-      position,
-      content,
-      buttons: [
-         {
-            action: "save",
-            label: sbsI18n("swade-grid-inventory.UI.Save_1509f561f2"),
-            default: true,
-            callback: save,
-         },
-      ],
-   })
-   async function save(_event, button) {
-      try {
-         const { form } = button
-         const updated = collectSlots(
-            form.querySelector(".sgi-slot-settings"),
-            slots,
-            true,
-         )
-         const changes = {
-            [`flags.${ID}.slots`]: updated,
-            [`flags.${ID}.slotGroups`]: collectSlotGroups(form),
-            [`flags.${ID}.paperDoll`]: {
-               ...data,
-               image:
-                  form
-                     .querySelector('file-picker[name="image"]')
-                     .value.trim() || DOLL,
-            },
-         }
-         await serialize(actor, async () => {
-            checkConfiguration(actor, updated)
-            await actor.update(changes)
-         })
-         await dialog.close({ submitted: true })
-      } catch (error) {
-         warn(error)
-      }
-   }
-   dialog.addEventListener(
-      "render",
-      () => {
-         const root = dialog.element
-         const designer = bindSlotDesigner(
-            root,
-            actor.flags?.[ID]?.slotGroups ?? [],
-         )
-         dialog.addEventListener("close", bindDollPreview(root, data), {
-            once: true,
-         })
-         const editor = root.querySelector(".sgi-slot-settings")
-         bindRows(editor, slotRow, designer.draw)
-         root
-            .querySelector(".sgi-reset-slots")
-            .addEventListener("click", () => {
-               editor.querySelector(".sgi-setting-rows").innerHTML =
-                  DEFAULT_SLOTS.map(slotRow).join("")
-               designer.reset([])
-            })
-      },
-      { once: true },
-   )
+   const position = Math.max(right, left) >= width
+      ? { width, left: right >= width ? rect.right + 8 : rect.left - width - 8 }
+      : { width }
+   const dialog = paperDollEditor(actor, position)
    const forget = () => {
       if (dollEditors.get(app) === dialog) dollEditors.delete(app)
       app.element
@@ -387,6 +312,196 @@ export async function editPaperDoll(actor, app, anchor) {
    } catch (error) {
       forget()
       throw error
+   }
+}
+
+function paperDollEditor(actor, position) {
+   const data = paperDoll(actor)
+   const { slots, slotGroups } = paperDollConfiguration(actor)
+   const editCapacity = actor && bulkEnabled() && game.user.isGM
+   const content = `<div class="sgi-config">
+  ${actor ? "" : `<p class="hint">${sbsI18n("swade-grid-inventory.UI.DefaultPaperDollHint")}</p>`}
+  <div class="sgi-doll-designer">
+  <fieldset>
+    <legend>${sbsI18n("swade-grid-inventory.UI.Paperdollimage_cdd07c3225")}</legend>
+    ${file("Image", "image", "image", data.image)}
+    <div class="sgi-image-preview" tabindex="0" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollpositionandscale_00d7bc558f")}"
+      data-tooltip-text="${sbsI18nAttribute("swade-grid-inventory.UI.DragtomoveScrolltoscale_b39d24d223")}"><img alt="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollpreview_b44d11f765")}" draggable="false"></div>
+  </fieldset>
+  <fieldset class="sgi-slot-designer">
+    <legend>${sbsI18n("swade-grid-inventory.UI.Slotlayout_bbf8c79ab5")}</legend>
+    <p class="hint">${sbsI18n("swade-grid-inventory.UI.PositionEquipmentSlots")}</p>
+    <div class="sgi-designer-board" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Paperdollslotlayout_ecba8f3508")}">
+      <div class="sgi-doll-art"><img class="sgi-designer-art" alt="" draggable="false"></div>
+    </div>
+    <div class="sgi-designer-tray">
+      <span>${sbsI18n("swade-grid-inventory.UI.Unpositioned_04c02b2905")}</span>
+      <div class="sgi-designer-unpositioned"></div>
+    </div>
+  </fieldset>
+  </div>
+  ${editCapacity ? `<fieldset><legend>${sbsI18n("swade-grid-inventory.Bulk.CarryCapacity")}</legend><div class="sgi-fields-3">
+    ${input(sbsI18n("swade-grid-inventory.Bulk.Adjustment"), "capacityAdjustment", actor.flags?.[ID]?.bulkCapacity?.adjustment ?? 0, 'type="number" step="1"')}
+    ${input(sbsI18n("swade-grid-inventory.Bulk.ThresholdOverride"), "capacityEncumbered", actor.flags?.[ID]?.bulkCapacity?.encumbered ?? "", 'type="number" min="0" step="1"')}
+    ${input(sbsI18n("swade-grid-inventory.Bulk.MaximumOverride"), "capacityMaximum", actor.flags?.[ID]?.bulkCapacity?.maximum ?? "", 'type="number" min="0" step="1"')}
+  </div></fieldset>` : ""}
+  <fieldset class="sgi-designer-groups">
+    <legend>${sbsI18n("swade-grid-inventory.UI.Slotgroups_89124e689a")}</legend>
+    <div class="sgi-designer-group-list"></div>
+    <button type="button" class="sgi-add-group"><i class="fa-solid fa-plus"></i> ${sbsI18n("swade-grid-inventory.UI.Addslotgroup_d4be31fe43")}</button>
+  </fieldset>
+  ${slotsEditor(slots, sbsI18n("swade-grid-inventory.UI.Equipmentslots_6e79bc0fa3"), sbsI18n("swade-grid-inventory.UI.Separatetypesandflagswithcommas_fcafb11a52"))}
+  <button type="button" class="sgi-reset-slots">${sbsI18n("swade-grid-inventory.UI.Restoredefaultslots_f5fe140492")}</button></div>`
+   let saving = false
+   const dialog = new DialogV2({
+      classes: ["sgi-dialog", "sbs-standard-swade-sheet"],
+      window: {
+         title: sbsI18n(
+            actor ? "swade-grid-inventory.UI.ConfigurePaperDoll_f6da9366dd" : "swade-grid-inventory.UI.DefaultPaperDoll",
+         ),
+         resizable: true,
+      },
+      form: { closeOnSubmit: false },
+      position,
+      content,
+      buttons: [
+         ...(actor ? [] : [{
+            action: "apply-all",
+            label: sbsI18n("swade-grid-inventory.UI.ApplyPaperDollToAll"),
+            callback: (_event, button) => save(button.form, true),
+         }]),
+         {
+            action: "save",
+            label: sbsI18n("swade-grid-inventory.UI.Save_1509f561f2"),
+            default: true,
+            callback: (_event, button) => save(button.form),
+         },
+      ],
+   })
+   async function save(form, applyAll = false) {
+      if (saving) return
+      saving = true
+      try {
+         const layout = {
+            slots: collectSlots(form.querySelector(".sgi-slot-settings"), slots, true),
+            slotGroups: collectSlotGroups(form),
+            paperDoll: {
+               ...data,
+               image:
+                  form
+                     .querySelector('file-picker[name="image"]')
+                     .value.trim() || DOLL,
+            },
+         }
+         if (!actor) {
+            if (applyAll && !await confirmDefaultPaperDoll()) return
+            await saveDefaultPaperDoll(layout, applyAll)
+            await dialog.close({ submitted: true })
+            return
+         }
+         const changes = Object.fromEntries(Object.entries(layout).map(([key, value]) => [`flags.${ID}.${key}`, value]))
+         if (editCapacity) {
+            const values = new FormData(form)
+            changes[`flags.${ID}.bulkCapacity`] = {
+               adjustment: Number(values.get("capacityAdjustment")) || 0,
+               encumbered: values.get("capacityEncumbered") === "" ? null : Number(values.get("capacityEncumbered")),
+               maximum: values.get("capacityMaximum") === "" ? null : Number(values.get("capacityMaximum")),
+            }
+         }
+         await serialize(actor, async () => {
+            checkConfiguration(actor, layout.slots)
+            await actor.update(changes)
+         })
+         await dialog.close({ submitted: true })
+      } catch (error) {
+         warn(error)
+      } finally {
+         saving = false
+      }
+   }
+   dialog.addEventListener(
+      "render",
+      () => {
+         const root = dialog.element
+         const designer = bindSlotDesigner(root, slotGroups)
+         dialog.addEventListener("close", bindDollPreview(root, data), {
+            once: true,
+         })
+         const editor = root.querySelector(".sgi-slot-settings")
+         bindRows(editor, slotRow, designer.draw)
+         root
+            .querySelector(".sgi-reset-slots")
+            .addEventListener("click", () => {
+               const defaults = actor ? paperDollConfiguration() : { slots: DEFAULT_SLOTS, slotGroups: [] }
+               editor.querySelector(".sgi-setting-rows").innerHTML =
+                  defaults.slots.map(slotRow).join("")
+               designer.reset(defaults.slotGroups)
+            })
+      },
+      { once: true },
+   )
+   return dialog
+}
+
+function confirmDefaultPaperDoll() {
+   return DialogV2.confirm({
+      classes: ["sgi-dialog", "sbs-standard-swade-sheet"],
+      window: { title: sbsI18n("swade-grid-inventory.UI.ApplyPaperDollToAll") },
+      content: `<p>${sbsI18n("swade-grid-inventory.UI.ApplyPaperDollConfirmation")}</p>`,
+      modal: true,
+      rejectClose: false,
+      yes: { label: sbsI18n("swade-grid-inventory.UI.ApplyPaperDollToAll") },
+   })
+}
+
+async function saveDefaultPaperDoll(layout, applyAll) {
+   const characters = game.actors.filter(actor => actor.type === "character")
+   const affected = characters.filter(actor => applyAll || actor.flags?.[ID]?.slots == null)
+   for (const scene of game.scenes) {
+      for (const token of scene.tokens) {
+         if (token.actorLink || token.baseActor?.type !== "character") continue
+         const actor = token.actor
+         if (!actor) continue
+         const ownSlots = applyAll ? token.delta?.flags?.[ID]?.slots : actor.flags?.[ID]?.slots
+         if (ownSlots == null) affected.push(actor)
+      }
+   }
+   // Check every affected inventory before changing the shared layout.
+   for (const actor of affected) {
+      try {
+         checkConfiguration(actor, layout.slots)
+      } catch (error) {
+         throw new Error(sbsI18n("swade-grid-inventory.UI.PaperDollConfigurationConflict", { name: actor.name, reason: error.message }))
+      }
+   }
+
+   await game.settings.set(ID, PAPER_DOLL_DEFAULT, layout)
+   if (!applyAll) return
+   const keys = Object.keys(layout)
+   const changes = characters.flatMap(actor => {
+      const fields = keys.filter(key => Object.hasOwn(actor.flags?.[ID] ?? {}, key))
+      return fields.length ? [{
+         _id: actor.id,
+         ...Object.fromEntries(fields.map(key => [`flags.${ID}.-=${key}`, null])),
+      }] : []
+   })
+   if (changes.length) {
+      const updated = await CONFIG.Actor.documentClass.updateDocuments(changes)
+      if (updated.length !== changes.length) throw new Error(sbsI18n("swade-grid-inventory.UI.PaperDollApplyIncomplete"))
+   }
+   ui.notifications.info(sbsI18n("swade-grid-inventory.UI.PaperDollApplied", { count: characters.length }))
+}
+
+function refreshDefaultPaperDoll() {
+   if (!game.ready) return
+   const tokens = globalThis.canvas?.scene?.tokens.map(token => token.actor).filter(Boolean) ?? []
+   for (const actor of new Set([...game.actors, ...tokens])) {
+      if (actor.type !== "character") continue
+      const flags = actor.flags?.[ID]
+      if (flags?.slots && flags?.slotGroups && flags?.paperDoll) continue
+      actor.reset()
+      actor.render(false)
+      if (!flags?.slots) Hooks.callAll("swadeGridInventoryCarrySettingsChanged", actor)
    }
 }
 
@@ -479,9 +594,17 @@ export function editItem(item) {
    const vault = item.flags?.["swade-better-setting"]?.partyStorageRoot
    const list = portable && container.layout === "list"
    const events = portable ? [...EVENTS, "open", "close"] : EVENTS
-   let paintedShape
+   const bulk = bulkEnabled()
+   const bulkFields = bulk ? `<fieldset><legend>${sbsI18n("swade-grid-inventory.Bulk.Label")}</legend>
+     <div class="sgi-fields-2">
+       ${input(sbsI18n("swade-grid-inventory.Bulk.Label"), "bulkValue", capitalizeLightBulk(data.bulk?.value) ?? "", `placeholder="${bulkValue(item) === 0.1 ? "L" : bulkValue(item)}"`)}
+       ${game.settings.get(ID, "equippedWeight") ? input(sbsI18n("swade-grid-inventory.Bulk.Equipped"), "bulkEquipped", capitalizeLightBulk(data.bulk?.equipped) ?? "") : ""}
+       ${input(sbsI18n("swade-grid-inventory.Bulk.PerQuantity"), "bulkPer", data.bulk?.per ?? 1, 'type="number" min="1" step="1"')}
+     </div><p class="hint">${sbsI18n("swade-grid-inventory.Bulk.InputHint")}</p></fieldset>` : ""
+   let paintedShape, footprint
    const content = `<fieldset>
     <legend>${sbsI18n("swade-grid-inventory.UI.Size_1af8519073")}</legend>
+    ${itemShapeEditor}
     <div class="sgi-fields-2">
       ${input("Width (cells)", sbsI18n("swade-grid-inventory.UI.width_dec0f004ea"), data.width ?? 1, sbsI18n("swade-grid-inventory.UI.typenumbermin1max50_3b2e8aaaa2"))}
       ${input("Height (cells)", sbsI18n("swade-grid-inventory.UI.height_39e0f5efdc"), data.height ?? 1, sbsI18n("swade-grid-inventory.UI.typenumbermin1max50_3b2e8aaaa2"))}
@@ -489,10 +612,10 @@ export function editItem(item) {
       ${input(sbsI18n("swade-grid-inventory.UI.EquipmentslotIDs_6f762505c6"), sbsI18n("swade-grid-inventory.UI.slot_6558838331"), data.slot, sbsI18n("swade-grid-inventory.UI.listsgislotidsplaceholderbelt_a5a2fb2379"))}
     </div>
     <label class="sgi-check"><input type="checkbox" name="fillImage" ${data.fillImage ? "checked" : ""}> ${sbsI18n("swade-grid-inventory.UI.Fillgridsquareswiththeitem_dc29089674")}</label>
-    <datalist id="sgi-slot-ids">${[...new Set([...DEFAULT_SLOTS, ...(item.parent?.type === "character" ? baseSlots(item.parent) : [])].map((slot) => slot.id))].map((id) => option(id, id)).join("")}</datalist>
+    <datalist id="sgi-slot-ids">${[...new Set([...DEFAULT_SLOTS, ...paperDollConfiguration().slots, ...(item.parent?.type === "character" ? baseSlots(item.parent) : [])].map((slot) => slot.id))].map((id) => option(id, id)).join("")}</datalist>
     ${input(sbsI18n("swade-grid-inventory.UI.Flagtags_15e87cd7fa"), sbsI18n("swade-grid-inventory.UI.tags_978c2f8941"), data.tags?.join(", "), sbsI18n("swade-grid-inventory.UI.placeholderpotionhealing_d0bcdbb393"))}
   </fieldset>
-  <fieldset>
+  ${bulkFields}<fieldset>
     <legend>${sbsI18n("swade-grid-inventory.UI.Container_0c7823e8c7")}</legend>
     ${
        portable
@@ -532,8 +655,13 @@ export function editItem(item) {
       </div>
       <div class="sgi-fields-2">
         <div class="sgi-container-outline" ${list ? "hidden" : ""}>${input("Outline", sbsI18n("swade-grid-inventory.UI.color_74284d9dcb"), container.color ?? "#58a79c", sbsI18n("swade-grid-inventory.UI.typecolor_43ea3922b2"))}</div>
-        ${input(`Weight limit (${unit()})`, sbsI18n("swade-grid-inventory.UI.limit_55ea09e571"), container.limit ?? 0, sbsI18n("swade-grid-inventory.UI.typenumbermin0stepany_d3e53eb6de"))}
-        ${portable ? input(sbsI18n("swade-grid-inventory.UI.Contentsweight_1a6fa20647"), "factor", (container.factor ?? 1) * 100, sbsI18n("swade-grid-inventory.UI.typenumbermin0max100_3237991a95")) : ""}
+        ${bulk ? input(sbsI18n("swade-grid-inventory.Bulk.Capacity"), "bulkLimit", bulkCapacity(container), 'type="number" min="0" step="0.1"') : input(`Weight limit (${unit()})`, "limit", container.limit ?? 0, sbsI18n("swade-grid-inventory.UI.typenumbermin0stepany_d3e53eb6de"))}
+        ${bulk ? `<label><span>${sbsI18n("swade-grid-inventory.Bulk.Reduction")}</span><select name="bulkReduction">
+          ${["none", "flat", "percent"].map(mode => `<option value="${mode}" ${bulkReductionMode(container) === mode ? "selected" : ""}>${sbsI18n(`swade-grid-inventory.Bulk.Reduction_${mode}`)}</option>`).join("")}
+        </select></label>
+        ${input(sbsI18n("swade-grid-inventory.Bulk.Ignored"), "bulkIgnored", container.bulkIgnored ?? 0, 'type="number" min="0" step="0.1"')}
+        ${input(sbsI18n("swade-grid-inventory.Bulk.ContentsPercent"), "bulkFactor", (container.bulkFactor ?? container.factor ?? 1) * 100, 'type="number" min="0" max="100"')}
+        <label class="sgi-check"><input type="checkbox" name="bulkWhileNested" ${container.bulkWhileNested ? "checked" : ""}>${sbsI18n("swade-grid-inventory.Bulk.WhileNested")}</label>` : portable ? input(sbsI18n("swade-grid-inventory.UI.Contentsweight_1a6fa20647"), "factor", (container.factor ?? 1) * 100, sbsI18n("swade-grid-inventory.UI.typenumbermin0max100_3237991a95")) : ""}
       </div>
       <details class="sgi-quantity-limits">
         <summary>${sbsI18n("swade-grid-inventory.UI.Quantitylimits_beae0ad710")}</summary>
@@ -546,7 +674,7 @@ export function editItem(item) {
       <datalist id="sgi-item-types">${typeOptions()}</datalist>
       ${input(sbsI18n("swade-grid-inventory.UI.Acceptedflags_6d95bb391a"), sbsI18n("swade-grid-inventory.UI.flags_2934fb49d6"), container.flags?.join(", "), sbsI18n("swade-grid-inventory.UI.placeholderpotionscopekeyvalue_0e3031f04d"))}
       <p class="hint">${sbsI18n("swade-grid-inventory.UI.Anitemcanmatchanylisted_f439abae12")}</p>
-      ${portable ? `<p class="hint">${sbsI18n("swade-grid-inventory.UI.Theweightlimitappliesbeforethis_584676bd5d")}</p>` : ""}
+      ${bulk ? `<p class="hint">${sbsI18n("swade-grid-inventory.Bulk.CapacityHint")}</p>` : portable ? `<p class="hint">${sbsI18n("swade-grid-inventory.UI.Theweightlimitappliesbeforethis_584676bd5d")}</p>` : ""}
     </div>
   </fieldset>
   ${slotsEditor(data.slots ?? [], sbsI18n("swade-grid-inventory.UI.Attachmentslots_241e177737"))}
@@ -555,6 +683,13 @@ export function editItem(item) {
   </fieldset>`
    return editDialog(`${item.name} · Inventory Settings`, content, {
       render: (root) => {
+         for (const field of root.querySelectorAll('[name="bulkValue"], [name="bulkEquipped"]')) {
+            field.addEventListener("input", () => {
+               const text = capitalizeLightBulk(field.value)
+               if (text !== field.value) field.value = text
+            })
+         }
+         footprint = bindItemShapeEditor(root, item, data)
          paintedShape = bindContainerPainter(root, container)
          const enabled = root.querySelector('[name="container"]')
          const fields = root.querySelector(".sgi-container-fields")
@@ -590,11 +725,14 @@ export function editItem(item) {
          })
       },
       save: (values, form) => {
+         if (bulk && [values.get("bulkValue"), values.get("bulkEquipped")].some(value => Number.isNaN(parseBulk(value)))) throw new Error(sbsI18n("swade-grid-inventory.Bulk.Invalid"))
          const enabled = portable || values.has("container")
          const layout = values.get("layout") === "list" ? "list" : "grid"
          const config = {
-            width: gridSize(values.get("width")),
-            height: gridSize(values.get("height")),
+            ...data,
+            ...(bulk ? {bulk: {...data.bulk, value: capitalizeLightBulk(values.get("bulkValue").trim()),
+              ...(values.has("bulkEquipped") ? {equipped: capitalizeLightBulk(values.get("bulkEquipped").trim())} : {}), per: Number(values.get("bulkPer")) || 1}} : {}),
+            ...footprint(),
             fillImage: values.has("fillImage"),
             customType: values.get("customType").trim().toLowerCase(),
             slot: splitList(values.get("slot").toLowerCase()).join(", "),
@@ -605,6 +743,10 @@ export function editItem(item) {
                data.slots,
             ),
             container: {
+               ...container,
+               ...(bulk ? {bulkLimit: Number(values.get("bulkLimit")) || 0,
+                 bulkReduction: values.get("bulkReduction"), bulkIgnored: Number(values.get("bulkIgnored")) || 0,
+                 bulkWhileNested: values.has("bulkWhileNested"), bulkFactor: Number(values.get("bulkFactor")) / 100} : {}),
                ...(enabled ? paintedShape() : containerShape(container)),
                color: values.get("color") ?? container.color ?? "#58a79c",
                limit: Number(values.get("limit") ?? container.limit) || 0,
@@ -640,7 +782,7 @@ export function editItem(item) {
                ...(portable
                   ? {
                        layout,
-                       factor: Number(values.get("factor")) / 100,
+                       factor: Number(values.get("factor") ?? (container.factor ?? 1) * 100) / 100,
                        visibility:
                           values.get("visibility") ??
                           container.visibility ??
@@ -687,8 +829,13 @@ export function editItem(item) {
    })
 }
 
-export function createItem(actor) {
-   const builder = game.modules.get("swade-better-setting")?.api?.openInventoryItemBuilder
+export async function createItem(actor, onAdded) {
+   const setting = game.modules.get("swade-better-setting")?.api
+   if (setting?.openItemBrowser && ["character", "npc"].includes(actor.type)) {
+      await setting.openItemBrowser(actor, "gear", {onAdded})
+      return false
+   }
+   const builder = setting?.openInventoryItemBuilder
    if (builder) return builder(actor)
    const choices = [...BUILTIN_TYPES, CONTAINER]
       .map((type) =>
@@ -723,13 +870,17 @@ function soundRule(rule = {}) {
    return `<div class="sgi-setting-row sgi-sound-row">
     ${input(sbsI18n("swade-grid-inventory.UI.Itemflag_9fa82c503b"), sbsI18n("swade-grid-inventory.UI.flag_807d0fbcae"), rule.flag, sbsI18n("swade-grid-inventory.UI.placeholderBlankforallitems_7fe3c11165"))}
     ${soundInputs(rule)}
-    <button type="button" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Removesoundrule_7dd9e803b1")}" class="sgi-remove"><i class="fa-solid fa-xmark"></i></button>
+    <button type="button" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Removesoundrule_7dd9e803b1")}" class="icon sgi-remove"><i class="fa-solid fa-xmark"></i></button>
   </div>`
 }
 
 class SoundRules extends ApplicationV2 {
    async render() {
-      const content = `<div class="sgi-sound-default">${file("General sound", "generalSound", "audio", game.settings.get(ID, "soundDefault"), "")}</div>
+      const label = "swade-grid-inventory.UI.DefaultSounds"
+      const content = `<div class="sgi-setting-row sgi-sound-row sgi-sound-default" role="group" aria-label="${sbsI18nAttribute(label)}">
+         <span>${sbsI18n(label)}</span>
+         ${soundInputs(game.settings.get(ID, "soundDefault"))}
+      </div>
       <p class="hint">${sbsI18n("swade-grid-inventory.UI.LeaveItemflagblanktoset_552400b53e")}</p>
       <div class="sgi-setting-rows">${game.settings.get(ID, "soundRules").map(soundRule).join("")}</div>
       <button type="button" class="sgi-add"><i class="fa-solid fa-plus"></i> ${sbsI18n("swade-grid-inventory.UI.Addrule_a27cff51a2")}</button>`
@@ -741,11 +892,11 @@ class SoundRules extends ApplicationV2 {
             render: (root) =>
                bindRows(root.querySelector(".sgi-config"), soundRule),
             save: async (_values, form) => {
-               await game.settings.set(ID, "soundDefault", form.querySelector('file-picker[name="generalSound"]').value.trim())
+               await game.settings.set(ID, "soundDefault", readSounds(form.querySelector(".sgi-sound-default")))
                await game.settings.set(
                   ID,
                   "soundRules",
-                  [...form.querySelectorAll(".sgi-sound-row")]
+                  [...form.querySelectorAll(".sgi-setting-rows .sgi-sound-row")]
                      .map((row) => ({
                         flag: row
                            .querySelector('input[name="flag"]')
@@ -761,9 +912,28 @@ class SoundRules extends ApplicationV2 {
    }
 }
 
+class DefaultPaperDoll extends ApplicationV2 {
+   async render() {
+      const width = Math.min(690, window.innerWidth - 16)
+      await paperDollEditor(null, { width }).render({ force: true })
+      return this
+   }
+}
+
 export function registerSettings() {
+   game.settings.register(ID, PAPER_DOLL_DEFAULT, {
+      scope: "world", config: false, type: Object, default: {}, onChange: refreshDefaultPaperDoll,
+   })
+   game.settings.registerMenu(ID, "editDefaultPaperDoll", {
+      name: sbsI18n("swade-grid-inventory.UI.DefaultPaperDoll"),
+      label: sbsI18n("swade-grid-inventory.UI.ConfigurePaperDoll_f6da9366dd"),
+      hint: sbsI18n("swade-grid-inventory.UI.DefaultPaperDollSettingHint"),
+      icon: "fa-solid fa-user-gear",
+      type: DefaultPaperDoll,
+      restricted: true,
+   })
    game.settings.register(ID, "soundDefault", {
-      scope: "world", config: false, type: String, default: "",
+      scope: "world", config: false, type: normalizeSoundDefaults, default: {},
    })
    game.settings.register(ID, "soundRules", {
       scope: "world",

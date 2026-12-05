@@ -1,12 +1,18 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {containerShape, gridSize} from "./container-shape.mjs";
+import {fittingRotations, itemShape, turnItem} from "./item-shape.mjs";
+import {bulkCapacity, bulkContainerError, bulkEnabled, bulkLeafStorageError} from "./bulk.mjs";
 
 export {gridSize};
 export const ID = "swade-grid-inventory";
+export const PAPER_DOLL_DEFAULT = "defaultPaperDoll";
 export const MONEY = "swade-better-money.money";
 export const CONTAINER = `${ID}.container`;
 const storageTypes = new Set();
 const storageRules = new Map();
+const plannedInventories = new WeakMap();
+
+export const plannedInventory = changes => plannedInventories.get(changes);
 
 export function registerStorageType(type, when) {
   if (!when) storageTypes.add(type);
@@ -18,7 +24,7 @@ export function registerStorageType(type, when) {
 export const ARMOR = ["head", "torso", "arms", "legs"];
 export const HANDS = ["main-hand", "off-hand"];
 export const EVENTS = ["drag", "equip", "place"];
-export const BUILTIN_TYPES = ["weapon", "armor", "shield", "gear", "consumable"];
+export const BUILTIN_TYPES = ["weapon", "armor", "shield", "gear", "consumable", "swade-better-combat.ammunition", "swade-better-combat.attachment"];
 export const EQUIP = {stored: 0, carried: 1, offHand: 2, worn: 3, mainHand: 4, twoHands: 5};
 
 export const DEFAULT_SLOTS = [
@@ -65,10 +71,8 @@ export function isPartyStorage(actor) {
 }
 
 export function dimensions(item, rotated = false) {
-  const {width, height} = settings(item);
-  const w = gridSize(width);
-  const h = gridSize(height);
-  return rotated ? [h, w] : [w, h];
+  const {width, height} = itemShape(settings(item), rotated);
+  return [width, height];
 }
 
 export function typesOf(item) {
@@ -78,11 +82,15 @@ export function typesOf(item) {
 }
 
 export function matchesInventoryQuery(item, query) {
-  if (!query.trim()) return true;
-  const normalize = value => String(value).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
-  const text = normalize([item.name, ...typesOf(item), ...(settings(item).tags ?? [])].join(" "));
-  return normalize(query.trim()).split(/\s+/).every(term => text.includes(term));
+  const terms = inventorySearchTerms(query);
+  if (!terms.length) return true;
+  const text = inventorySearchText(item);
+  return terms.every(term => text.includes(term));
 }
+
+const normalizeSearch = value => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+export const inventorySearchText = item => normalizeSearch([item.name, ...typesOf(item), ...(settings(item).tags ?? [])].join(" "));
+export const inventorySearchTerms = query => query.trim() ? normalizeSearch(query.trim()).split(/\s+/) : [];
 
 export function matchesFlag(item, selector) {
   if (selector.startsWith("#")) return settings(item).tags?.includes(selector.slice(1).toLowerCase()) ?? false;
@@ -96,7 +104,19 @@ export function matchesFlag(item, selector) {
   return value != null && String(value).toLowerCase() === expected.toLowerCase();
 }
 
-function matchesType(item, types = []) {
+export function matchesInventoryFlags(item, selectors) {
+  let flags;
+  return selectors.some(selector => {
+    if (matchesFlag(item, selector)) return true;
+    if (selector.startsWith("#") || /[.=]/.test(selector)) return false;
+    const effects = globalThis.game?.modules?.get("swade-better-effects")?.api;
+    if (!effects?.getFlags || !effects.normalizeFlag) return false;
+    flags ??= effects.getFlags(item.flagSource ?? item) ?? [];
+    return flags.includes(effects.normalizeFlag(selector));
+  });
+}
+
+export function matchesType(item, types = []) {
   if (types.includes("*")) return true;
   const itemTypes = typesOf(item);
   return types.some(type => itemTypes.includes(type.toLowerCase()));
@@ -125,6 +145,19 @@ function slotMatch(item, slot) {
   return best;
 }
 
+export function equipmentPlacement(item, slot, rotated, origin) {
+  const placement = {kind: "slot", slot, rotated};
+  if (!HANDS.includes(slot)) return placement;
+  if (origin?.kind === "slot" && HANDS.includes(origin.slot)) {
+    return {...placement, twoHands: !!origin.twoHands};
+  }
+  const combat = globalThis.game?.modules?.get("swade-better-combat")?.api;
+  const source = item.flagSource ?? item;
+  const required = item.type === "weapon" && (combat?.requiresTwoHands?.(source)
+    ?? (source.flags?.["swade-better-combat"]?.requiresTwoHands === true));
+  return {...placement, twoHands: required};
+}
+
 export function bestSlotPlacement(state, item, slots, rotated) {
   const preferred = splitList(settings(item).slot);
   const candidates = [...state.slots.values()].filter(slot => !state.locks.has(slot.id) && fitsSlot(item, slot));
@@ -136,7 +169,7 @@ export function bestSlotPlacement(state, item, slots, rotated) {
     || Math.max(1, a.types?.length ?? 0) - Math.max(1, b.types?.length ?? 0) || Number(standard(b)) - Number(standard(a)));
   const items = [...state.items.values()];
   for (const slot of candidates) {
-    const target = {kind: "slot", slot: slot.id, rotated};
+    const target = equipmentPlacement(item, slot.id, rotated, state.placements.get(item.id));
     try {
       planMove(items, slots, item, target, state);
       return target;
@@ -168,14 +201,14 @@ export function equippedWeightOf(item) {
   return item.flags?.[ID]?.equippedWeight ?? defaultEquippedWeightOf(item);
 }
 
-function storageFor(item) {
+function storageFor(item, bulk) {
   const data = settings(item).container ?? {};
   const portable = item.type === CONTAINER;
   return portable || data.enabled ? {
     item, ...containerShape(data),
     list: portable && data.layout === "list",
     factor: portable ? Math.min(1, Math.max(0, Number(data.factor ?? 1) || 0)) : 1,
-    limit: Math.max(0, Number(data.limit) || 0),
+    limit: bulk ? bulkCapacity(data) : Math.max(0, Number(data.limit) || 0),
     quantityLimit: Math.max(0, Number(data.quantityLimit) || 0),
     quantityRules: data.quantityRules ?? [],
     color: /^#[0-9a-f]{6}$/i.test(data.color) ? data.color : "#58a79c",
@@ -186,6 +219,7 @@ function storageFor(item) {
 export function inventoryParent(state, id) {
   const placement = state.placements.get(id);
   if (placement?.kind === "grid") return {id: placement.container, grid: true};
+  if (placement?.kind === "combat-mount") return {id: placement.parent, grid: false};
   const parent = state.attachmentSlots.get(placement?.slot)?.parent;
   return parent && {id: parent.id, grid: false};
 }
@@ -202,7 +236,12 @@ function contains(state, item, descendant) {
 }
 
 export function contentsWeight(state, id) {
-  return (state.gridItems.get(id) ?? []).reduce((total, {item}) => total + loadedWeight(state, item), 0);
+  const grid = state.grids.get(id);
+  if (!grid) return 0;
+  if (grid.indexedWeight !== undefined) return grid.indexedWeight;
+  const total = state.gridItems.get(id).reduce((sum, {item}) => sum + loadedWeight(state, item), 0);
+  if (!state.building) grid.indexedWeight = total;
+  return total;
 }
 
 export function loadedWeight(state, item) {
@@ -211,12 +250,45 @@ export function loadedWeight(state, item) {
   return weightOf(item) + attachments + factor * contentsWeight(state, item.id);
 }
 
-export function baseSlots(actor) {
-  if (actor.flags?.["swade-better-mounts-and-vehicles"]?.grid) {
-    return actor.flags["swade-better-mounts-and-vehicles"].containerSlots
-      ?? actor.flags?.[ID]?.slots?.filter(slot => slot.id.startsWith("bmv-container-")) ?? [];
+export function weightContainerError(before, after, checkLimitChanges = false) {
+  if (!after.hasWeightLimits) return "";
+  for (const grid of after.grids.values()) {
+    if (!grid.limit) continue;
+    const id = grid.item.id;
+    const next = contentsWeight(after, id);
+    if (next <= grid.limit + 1e-8) continue;
+    const oldLimit = before.grids.get(id)?.limit;
+    if (next > contentsWeight(before, id) + 1e-8 || (checkLimitChanges && (!oldLimit || grid.limit < oldLimit))) {
+      return `${grid.item.name} would exceed its weight limit.`;
+    }
   }
-  return isPartyStorage(actor) ? [] : actor.flags?.[ID]?.slots ?? DEFAULT_SLOTS;
+  return "";
+}
+
+const NO_SLOTS = Object.freeze([]);
+
+export function storageProfile(actor) {
+  const module = actor?.type === "vehicle" ? "swade-better-vehicles" : "swade-better-mounts";
+  return actor?.flags?.[module] ?? actor?.flags?.["swade-better-mounts-and-vehicles"];
+}
+
+export function baseSlots(actor) {
+  const profile = storageProfile(actor);
+  if (profile?.grid) {
+    return profile.containerSlots
+      ?? actor.flags?.[ID]?.slots?.filter(slot => slot.id.startsWith("bmv-container-")) ?? NO_SLOTS;
+  }
+  return isPartyStorage(actor) ? NO_SLOTS : paperDollConfiguration(actor).slots;
+}
+
+export function paperDollConfiguration(actor) {
+  const local = actor?.flags?.[ID];
+  const defaults = !actor || actor.type === "character" ? globalThis.game?.settings?.get(ID, PAPER_DOLL_DEFAULT) : null;
+  return {
+    slots: local?.slots ?? defaults?.slots ?? DEFAULT_SLOTS,
+    slotGroups: local?.slotGroups ?? (local?.slots ? [] : defaults?.slotGroups ?? []),
+    paperDoll: local?.paperDoll ?? defaults?.paperDoll
+  };
 }
 
 function legacyPlacement(item, slots) {
@@ -238,24 +310,27 @@ function legacyPlacement(item, slots) {
 }
 
 export function readPlacement(item, slots) {
+  const host = globalThis.game?.modules?.get("swade-better-combat")?.api?.mountParent?.(item);
+  if (host) return {kind: "combat-mount", parent: host.id};
   if (isNaturalWeapon(item)) return {kind: "natural", equipStatus: item.system?.equipStatus};
   const saved = item.flags?.[ID]?.placement;
-  if (item.system?.equipStatus === EQUIP.stored) return {kind: "stored", rotated: !!saved?.rotated};
+  if (item.system?.equipStatus === EQUIP.stored) return {kind: "stored", rotated: turnItem(saved?.rotated)};
   if (saved && (saved.equipStatus == null || saved.equipStatus === item.system?.equipStatus)) return saved;
   return legacyPlacement(item, slots);
 }
 
-export function buildState(items, slotDefinitions, overrides = new Map()) {
+export function buildState(items, slotDefinitions, overrides = new Map(), capacityOnly = false) {
   const slots = new Map(slotDefinitions.map(slot => [slot.id, slot]));
   const state = {
     slots, items: new Map(items.filter(isGear).map(item => [item.id, item])), placements: new Map(),
     occupants: new Map(), locks: new Map(), grids: new Map(), rootGrids: new Map(), gridItems: new Map(), stored: new Map(),
     attachmentSlots: new Map(), attachedItems: new Map(), inactiveOccupants: new Map(), naturalWeapons: new Map(),
-    hasWeightLimits: false, hasRejectedPlacements: false
+    hasWeightLimits: false, hasRejectedPlacements: false, bulk: bulkEnabled(), building: true, capacityOnly
   };
-  const pending = [];
+  const explicit = [], inferred = [];
+  const combat = globalThis.game?.modules?.get("swade-better-combat")?.api;
   for (const item of state.items.values()) {
-    const storage = storageFor(item);
+    const storage = storageFor(item, state.bulk);
     if (storage) {
       state.grids.set(item.id, storage);
       state.hasWeightLimits ||= storage.limit > 0;
@@ -266,15 +341,28 @@ export function buildState(items, slotDefinitions, overrides = new Map()) {
       state.attachmentSlots.set(id, definition);
       return definition;
     });
-    const placement = overrides.has(item.id) ? overrides.get(item.id) : readPlacement(item, slots);
-    if (isNaturalWeapon(item)) {
+    const supported = item.type === "weapon" || item.type === "swade-better-combat.attachment";
+    const parent = supported && combat?.mountParent && state.items.get(item.flags?.["swade-better-combat"]?.mountedTo);
+    const placement = overrides.has(item.id) ? overrides.get(item.id)
+      : ["weapon", "armor", "shield"].includes(parent?.type) && parent !== item && !parent.flags?.["swade-better-combat"]?.mountedTo
+        ? {kind: "combat-mount", parent: parent.id} : readPlacement(item, slots);
+    if (placement?.kind === "combat-mount" && state.items.has(placement.parent)) {
+      state.placements.set(item.id, placement);
+      rememberAttachment(item, {parent: state.items.get(placement.parent)});
+    } else if (isNaturalWeapon(item)) {
       state.naturalWeapons.set(item.id, item);
       state.placements.set(item.id, placement);
     } else if (placement?.kind === "stored") state.stored.set(item.id, item);
-    else if (placement) pending.push({item, placement, attachments});
+    else if (placement) {
+      const entries = overrides.has(item.id) || item.flags?.[ID]?.placement ? explicit : inferred;
+      entries.push({item, placement, attachments});
+    }
+  }
+  if (!state.bulk && state.hasWeightLimits) {
+    for (const grid of state.grids.values()) grid.indexedWeight = 0;
   }
   // Explicit placements take precedence over equipment inferred from a legacy sheet.
-  pending.sort((a, b) => Number(explicit(b.item)) - Number(explicit(a.item)));
+  const pending = explicit.concat(inferred);
   const waiting = pending.filter(({placement}) => placement.kind === "slot");
   let equipped;
   do {
@@ -305,15 +393,18 @@ export function buildState(items, slotDefinitions, overrides = new Map()) {
   state.gridItems = new Map([...state.grids.keys()].map(id => [id, []]));
   for (const {item, placement} of pending) {
     if (placement.kind !== "grid" || gridError(state, item, placement)) continue;
-    const grid = state.grids.get(placement.container);
-    const entries = state.gridItems.get(placement.container);
-    state.placements.set(item.id, placement);
-    entries.push({item, placement});
-    recordQuantity(grid, item);
-    if (!grid.list) occupyCells(grid, item, placement, entries.length);
+    placeGridEntry(state, item, placement);
   }
   state.hasRejectedPlacements = pending.some(({item, placement}) =>
     (placement.kind === "slot" || placement.kind === "grid") && !state.placements.has(item.id));
+  state.building = false;
+  if (state.bulk) state.equipStatuses = new Map([...state.items.values()].map(item => {
+    const placement = state.placements.get(item.id) ?? overrides.get(item.id);
+    const status = overrides.has(item.id) && placement
+      ? equipStatus(item, {...placement, inactive: placement.kind === "slot" && state.occupants.get(placement.slot)?.id !== item.id})
+      : item.system?.equipStatus;
+    return [item.id, status];
+  }));
   return state;
 
   function rememberAttachment(item, slot) {
@@ -321,9 +412,23 @@ export function buildState(items, slotDefinitions, overrides = new Map()) {
     if (!state.attachedItems.has(slot.parent.id)) state.attachedItems.set(slot.parent.id, []);
     state.attachedItems.get(slot.parent.id).push(item);
   }
+}
 
-  function explicit(item) {
-    return overrides.has(item.id) || Boolean(item.flags?.[ID]?.placement);
+function placeGridEntry(state, item, placement) {
+  const grid = state.grids.get(placement.container);
+  const entries = state.gridItems.get(placement.container);
+  state.placements.set(item.id, placement);
+  entries.push({item, placement});
+  if (grid.quantityLimit || grid.quantityRules.length) recordQuantity(grid, item);
+  if (!grid.list && !state.capacityOnly) occupyCells(grid, item, placement, entries.length);
+  if (!state.bulk && state.hasWeightLimits) {
+    let added = loadedWeight(state, item);
+    for (let link = {id: grid.item.id, grid: true}; link && added; link = inventoryParent(state, link.id)) {
+      if (!link.grid) continue;
+      const parent = state.grids.get(link.id);
+      parent.indexedWeight += added;
+      added *= parent.factor;
+    }
   }
 }
 
@@ -331,7 +436,7 @@ export function gridError(state, item, placement) {
   const error = storageError(state, item, placement.container);
   if (error) return error;
   const grid = state.grids.get(placement.container);
-  return grid.list ? "" : cellError(state.gridItems.get(placement.container), grid, item, placement);
+  return grid.list || state.capacityOnly ? "" : cellError(state.gridItems.get(placement.container), grid, item, placement);
 }
 
 export function storageError(state, item, container) {
@@ -340,16 +445,46 @@ export function storageError(state, item, container) {
   if (!grid) return sbsI18n("swade-grid-inventory.UI.Chooseanavailablecontainer_a6b07f377b");
   if (contains(state, item, container)) return sbsI18n("swade-grid-inventory.UI.Acontainercannotgoinsideitself_1a84554bfb");
   if (grid.types.length || grid.flags.length) {
-    const allowed = matchesType(item, grid.types) || grid.flags.some(flag => matchesFlag(item, flag));
+    const allowed = matchesType(item, grid.types) || matchesInventoryFlags(item, grid.flags);
     if (!allowed) return `${grid.item.name} does not accept this item.`;
   }
   const quantityError = containerQuantityError(state, item, container);
   if (quantityError) return quantityError;
-  if (!state.hasWeightLimits) return "";
+  // Keep saved placements accessible even when weights or capacity settings
+  // changed. A move is checked against the complete before and after loads.
+  if (!state.hasWeightLimits || state.building) return "";
+  if (state.items.get(item.id) === item && state.placements.get(item.id)?.container === container) return "";
+  if (state.bulk) {
+    if (!state.grids.has(item.id) && !state.attachedItems.has(item.id)
+      && item.type !== CONTAINER && !settings(item).container?.enabled && !settings(item).slots?.length
+      && onlyGridParents(item.id) && onlyGridParents(container)) {
+      return bulkLeafStorageError(state, item, grid);
+    }
+    const cache = state.bulkStorageErrors ??= new WeakMap();
+    const cached = cache.get(item) ?? new Map();
+    cache.set(item, cached);
+    if (cached.has(container)) return cached.get(container);
+    const items = [...state.items.values()].filter(entry => entry.id !== item.id);
+    items.push(item);
+    const overrides = new Map(state.placements);
+    for (const entry of items) {
+      // The capacity probe ignores coordinates. Keep rejected placements
+      // unplaced so overlapping items cannot silently count against capacity.
+      if (!overrides.has(entry.id)) overrides.set(entry.id, state.stored.has(entry.id) ? {kind: "stored"} : null);
+    }
+    overrides.set(item.id, {kind: "grid", container});
+    const next = buildState(items, [...state.slots.values()].filter(slot => !slot.parent), overrides, true);
+    next.equipStatuses = new Map(state.equipStatuses);
+    next.equipStatuses.set(item.id, EQUIP.carried);
+    const error = bulkContainerError(state, next);
+    cached.set(container, error);
+    return error;
+  }
   const mass = loadedWeight(state, item);
   const changes = new Map();
   addWeight({id: container, grid: true}, mass);
-  addWeight(inventoryParent(state, item.id), -mass);
+  const previous = state.items.get(item.id);
+  if (previous) addWeight(inventoryParent(state, item.id), previous === item ? -mass : -loadedWeight(state, previous));
   for (const [affected, change] of changes) {
     if (change > 0 && affected.limit && contentsWeight(state, affected.item.id) + change > affected.limit + 1e-8) {
       return `${affected.item.name} would exceed its weight limit.`;
@@ -364,6 +499,13 @@ export function storageError(state, item, container) {
       changes.set(parent, (changes.get(parent) ?? 0) + change);
       change *= parent.factor;
     }
+  }
+
+  function onlyGridParents(id) {
+    for (let link = inventoryParent(state, id); link; link = inventoryParent(state, link.id)) {
+      if (!link.grid) return false;
+    }
+    return true;
   }
 }
 
@@ -381,15 +523,7 @@ function quantityTotals(grid) {
 }
 
 function matchesQuantityRule(item, {rule, selectors}) {
-  if (rule.kind !== "flag") return matchesType(item, selectors);
-  const effects = globalThis.game?.modules?.get("swade-better-effects")?.api;
-  let flags;
-  return selectors.some(selector => {
-    if (matchesFlag(item, selector)) return true;
-    if (!effects?.getFlags) return false;
-    flags ??= effects.getFlags(item) ?? [];
-    return flags.includes(effects.normalizeFlag(selector));
-  });
+  return rule.kind === "flag" ? matchesInventoryFlags(item, selectors) : matchesType(item, selectors);
 }
 
 function recordQuantity(grid, item) {
@@ -408,6 +542,11 @@ function recordQuantity(grid, item) {
 export function containerQuantities(state, container, item) {
   const grid = state.grids.get(container);
   if (!grid) return null;
+  if (!grid.quantityLimit && !grid.quantityRules.length) {
+    const entries = state.gridItems.get(container);
+    const current = entries.reduce((sum, entry) => entry.item.id === item?.id ? sum : sum + quantityOf(entry.item), 0);
+    return {current: current + (item ? quantityOf(item) : 0), limit: 0, rules: []};
+  }
   const totals = quantityTotals(grid);
   const previous = totals.entries.get(item?.id);
   const added = item ? quantityOf(item) : 0;
@@ -440,7 +579,14 @@ export function containerQuantityError(state, item, container) {
 function occupyCells(grid, item, {x, y, rotated}, index) {
   // The 1-based index preserves insertion order and reserves zero for empty cells.
   const cells = grid.cells ??= new Uint16Array(grid.width * grid.height);
-  const [width, height] = dimensions(item, rotated);
+  const {width, height, runs} = itemShape(settings(item), rotated);
+  if (runs) {
+    for (const run of runs) {
+      const start = (y + run.y) * grid.width + x + run.x;
+      cells.fill(index, start, start + run.length);
+    }
+    return;
+  }
   for (let row = y; row < y + height; row++) {
     const start = row * grid.width + x;
     cells.fill(index, start, start + width);
@@ -448,22 +594,25 @@ function occupyCells(grid, item, {x, y, rotated}, index) {
 }
 
 function cellError(entries, grid, item, {x, y, rotated}) {
-  const [width, height] = dimensions(item, rotated);
+  const {width, height, runs} = itemShape(settings(item), rotated);
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x + width > grid.width || y + height > grid.height) {
     return `This item extends beyond ${grid.item.name}.`;
   }
   if (grid.pattern) {
-    for (let row = y; row < y + height; row++) {
-      if (grid.pattern[row].slice(x, x + width).includes(".")) {
+    for (let i = 0; i < (runs?.length ?? height); i++) {
+      const run = runs?.[i];
+      const left = x + (run?.x ?? 0);
+      if (grid.pattern[y + (run?.y ?? i)].slice(left, left + (run?.length ?? width)).includes(".")) {
         return `This item crosses an unpainted cell in ${grid.item.name}.`;
       }
     }
   }
   if (grid.cells) {
     let first = Infinity;
-    for (let row = y; row < y + height; row++) {
-      const start = row * grid.width + x;
-      for (let at = start; at < start + width; at++) {
+    for (let i = 0; i < (runs?.length ?? height); i++) {
+      const run = runs?.[i];
+      const start = (y + (run?.y ?? i)) * grid.width + x + (run?.x ?? 0);
+      for (let at = start; at < start + (run?.length ?? width); at++) {
         const index = grid.cells[at];
         if (index && index < first && entries[index - 1].item.id !== item.id) first = index;
       }
@@ -482,8 +631,9 @@ export function findSpace(state, item, rotated = false, onlyContainer, near) {
   let nearest = null;
   let distance = Infinity;
   let originDistance = Infinity;
-  const [itemWidth, itemHeight] = dimensions(item);
-  const rotations = itemWidth === itemHeight ? [rotated] : [rotated, !rotated];
+  const config = settings(item);
+  const initial = itemShape(config, rotated);
+  const rotations = fittingRotations(initial, rotated);
   const grids = onlyContainer ? [state.grids.get(onlyContainer)].filter(Boolean) : state.rootGrids.values();
   for (const grid of grids) {
     const container = grid.item.id;
@@ -491,25 +641,41 @@ export function findSpace(state, item, rotated = false, onlyContainer, near) {
     if (grid.list) return listDrop(state, item, container, rotated);
     const entries = state.gridItems.get(container);
     for (const turn of rotations) {
-      const [width, height] = turn ? [itemHeight, itemWidth] : [itemWidth, itemHeight];
+      const shape = turn === rotated ? initial : itemShape(config, turn);
+      const {width, height} = shape;
       for (let y = 0; y + height <= grid.height; y++) {
         for (let x = 0; x + width <= grid.width; x++) {
+          const steps = near ? Math.max(0, x - near.x, near.x - x - width + 1)
+            + Math.max(0, y - near.y, near.y - y - height + 1) : 0;
+          const originSteps = near ? Math.abs(x - near.x) + Math.abs(y - near.y) : 0;
+          if (!(steps < distance || (steps === distance && originSteps < originDistance))) continue;
+          if (!spaceIsClear(grid, entries, item.id, x, y, shape)) continue;
           const placement = {kind: "grid", container, x, y, rotated: turn};
-          if (cellError(entries, grid, item, placement)) continue;
-          if (!near) return placement;
-          const steps = Math.max(0, x - near.x, near.x - x - width + 1)
-            + Math.max(0, y - near.y, near.y - y - height + 1);
-          const originSteps = Math.abs(x - near.x) + Math.abs(y - near.y);
-          if (steps < distance || (steps === distance && originSteps < originDistance)) {
-            distance = steps;
-            originDistance = originSteps;
-            nearest = placement;
-          }
+          if (!originSteps) return placement;
+          distance = steps;
+          originDistance = originSteps;
+          nearest = placement;
         }
       }
     }
   }
   return nearest;
+}
+
+function spaceIsClear(grid, entries, itemId, x, y, {width, height, runs}) {
+  for (let i = 0; i < (runs?.length ?? height); i++) {
+    const run = runs?.[i];
+    const row = y + (run?.y ?? i);
+    const pattern = grid.pattern?.[row];
+    const offset = row * grid.width;
+    const left = x + (run?.x ?? 0);
+    for (let column = left; column < left + (run?.length ?? width); column++) {
+      if (pattern?.[column] === ".") return false;
+      const index = grid.cells?.[offset + column];
+      if (index && entries[index - 1].item.id !== itemId) return false;
+    }
+  }
+  return true;
 }
 
 export function fitListContents(items, slots, original, container) {
@@ -534,7 +700,14 @@ export function fitListContents(items, slots, original, container) {
       const target = findSpace(state, item, placement.rotated, container);
       if (!target) return item;
       placements.set(item.id, target);
-      state = buildState(items, slots, placements);
+      // This state belongs to the current packing attempt. Update its indexes
+      // in place instead of reconstructing every slot and container per item.
+      placeGridEntry(state, item, target);
+      if (state.bulk) {
+        state.equipStatuses.set(item.id, EQUIP.carried);
+        state.bulkTotals = undefined;
+        state.bulkStorageErrors = undefined;
+      }
     }
   }
 }
@@ -551,18 +724,112 @@ export function gridDrop(state, item, target) {
   return findSpace(state, item, target.rotated, target.container, grid?.pattern ? target : undefined);
 }
 
-export function occupiedChildren(state, item) {
-  return (state.gridItems.get(item.id)?.length ?? 0) > 0
-    || (state.attachedItems.get(item.id)?.length ?? 0) > 0;
+export function swapPlacements(state, slots, item, other, rotated) {
+  const origin = state.placements.get(item.id);
+  const destination = state.placements.get(other.id);
+  if (![origin, destination].every(placement => placement?.kind === "grid" || placement?.kind === "slot")) return null;
+  for (const target of replacementPlacements(item, origin, destination, rotated)) {
+    for (const back of replacementPlacements(other, destination, origin)) {
+      const changes = new Map([[item.id, target], [other.id, back]]);
+      const next = validateExchange(state, slots, [...state.items.values()], changes);
+      if (next) return {changes, next};
+    }
+  }
+  return null;
+}
+
+export function replacementPlacements(item, origin, destination, rotated = origin.rotated) {
+  if (destination.kind === "slot") return [equipmentPlacement(item, destination.slot, rotated, origin)];
+  return fittingRotations(itemShape(settings(item)), rotated).map(turn => ({...destination, rotated: turn}));
+}
+
+export function canRepositionInGrid(state, item, target) {
+  const origin = state.placements.get(item.id);
+  if (state.hasRejectedPlacements || state.items.get(item.id) !== item || target.kind !== "grid"
+    || origin?.kind !== "grid" || origin.container !== target.container
+    || equipStatus(item, target) !== item.system?.equipStatus) return false;
+  // Full planning also reconciles legacy equipment states on attachment slots.
+  for (const [id] of state.attachmentSlots) {
+    const attached = slotOccupant(state, id);
+    if (!attached) continue;
+    const placement = state.placements.get(attached.id);
+    const inactive = !state.occupants.has(id);
+    if (equipStatus(attached, {...placement, inactive}) !== attached.system?.equipStatus) return false;
+  }
+  return true;
+}
+
+export function repositionGridPair(state, first, second, rotated) {
+  // Undefined delegates to general exchange planning. Null means this grid
+  // was checked and neither item can use the other's position.
+  const from = state.placements.get(first.id);
+  const to = state.placements.get(second.id);
+  if (!from || !to || !canRepositionInGrid(state, first, to) || !canRepositionInGrid(state, second, from)) return undefined;
+  const grid = state.grids.get(from.container);
+  if (grid.list) return undefined;
+  if (storageError(state, first, from.container) || storageError(state, second, from.container)) return null;
+
+  // Only the two footprints change. Probe the grid's small occupancy array
+  // without rebuilding slots, container trees, weight or Bulk for the actor.
+  const entries = state.gridItems.get(from.container);
+  const trial = {...grid, cells: grid.cells.slice()};
+  const firstIndex = entries.findIndex(({item}) => item.id === first.id) + 1;
+  occupyCells(trial, first, from, 0);
+  occupyCells(trial, second, to, 0);
+  for (const target of replacementPlacements(first, from, to, rotated)) {
+    if (cellError(entries, trial, first, target)) continue;
+    occupyCells(trial, first, target, firstIndex);
+    const back = replacementPlacements(second, to, from).find(placement => !cellError(entries, trial, second, placement));
+    if (back) return new Map([[first.id, target], [second.id, back]]);
+    occupyCells(trial, first, target, 0);
+  }
+  return null;
+}
+
+// Evaluate both replacements together, with both original footprints vacated.
+export function validateExchange(before, slots, items, changes) {
+  const next = buildState(items, slots, changes);
+  for (const [id, placement] of changes) {
+    if (next.placements.get(id) !== placement) return null;
+    if (placement.kind === "slot" && before.slots.has(placement.slot)
+      && next.occupants.get(placement.slot)?.id !== id) return null;
+  }
+  for (const [id] of before.placements) {
+    if (next.items.has(id) && !next.placements.has(id)) return null;
+  }
+  if (before.bulk ? bulkContainerError(before, next) : weightContainerError(before, next)) return null;
+  for (const [id, placement] of next.placements) {
+    if (placement.kind !== "slot" || !next.attachmentSlots.has(placement.slot)) continue;
+    const adjusted = {...placement, inactive: next.occupants.get(placement.slot)?.id !== id};
+    const attached = next.items.get(id);
+    if (changes.has(id) || equipStatus(attached, adjusted) !== attached.system?.equipStatus) changes.set(id, adjusted);
+  }
+  return next;
 }
 
 export function canEquipInSlot(state, items, slots, item, slot, target) {
   if (!fitsSlot(item, slot) || state.locks.has(slot.id)) return false;
-  // Moving into an empty standalone slot can only free storage. Attachments,
-  // coverage, and previously rejected placements still need a full simulation.
-  if (!state.hasRejectedPlacements && !slot.parent && !state.occupants.has(slot.id)
-    && state.placements.get(item.id)?.kind !== "slot" && !settings(item).slots?.length
-    && !target.twoHands && !coveredSlots(item, target, state.slots).length) return true;
+  // Standalone slots do not affect other equipment unless an item grants slots
+  // or covers additional body parts. Simulate the full move in those cases.
+  const origin = state.placements.get(item.id);
+  const occupant = state.occupants.get(slot.id);
+  if (!state.hasRejectedPlacements && !slot.parent
+    && origin?.kind !== "slot" && !settings(item).slots?.length
+    && !target.twoHands && !coveredSlots(item, target, state.slots).length) {
+    if (!occupant) return true;
+    const held = state.placements.get(occupant.id);
+    if (!state.grids.has(occupant.id) && !state.grids.has(item.id) && !settings(occupant).slots?.length
+      && !held.twoHands && !coveredSlots(occupant, held, state.slots).length) {
+      if (!origin) return true;
+      const grid = state.rootGrids.get(origin.container);
+      if (origin.kind === "grid" && grid && !grid.flags.length && !grid.quantityRules.length) {
+        // Check the displaced item against the candidate's vacated footprint.
+        // Reusing the candidate ID substitutes its occupancy, quantity and load.
+        const displaced = {id: item.id, name: occupant.name, type: occupant.type, system: occupant.system, flags: occupant.flags};
+        if (replacementPlacements(displaced, held, origin).some(placement => !gridError(state, displaced, placement))) return true;
+      }
+    }
+  }
   try {
     planMove(items, slots, item, target, state);
     return true;
@@ -594,7 +861,7 @@ export function planMove(items, slots, item, target, original = buildState(items
       const origin = original.placements.get(item.id);
       const listOrigin = original.stored.has(item.id) ? "stored" : !origin || origin.kind === "loose" ? "loose" : null;
       changes.set(other.id, active && listOrigin
-        ? {kind: listOrigin, rotated: !!original.placements.get(other.id)?.rotated}
+        ? {kind: listOrigin, rotated: turnItem(original.placements.get(other.id)?.rotated)}
         : {kind: "loose"});
     }
     if (target.twoHands && (!HANDS.includes(slot.id) || !HANDS.every(id => original.slots.has(id)))) {
@@ -612,7 +879,7 @@ export function planMove(items, slots, item, target, original = buildState(items
       if (id === other?.id && active && (!original.placements.has(item.id) || original.placements.get(item.id)?.kind === "loose")) continue;
       const displaced = original.items.get(id);
       const pending = buildState(withItem, slots, changes);
-      const rotated = !!original.placements.get(id)?.rotated;
+      const rotated = turnItem(original.placements.get(id)?.rotated);
       let space;
       if (!active) {
         if (pending.grids.has(slot.parent.id)) space = findSpace(pending, displaced, rotated, slot.parent.id);
@@ -626,6 +893,8 @@ export function planMove(items, slots, item, target, original = buildState(items
     }
   }
   const next = buildState(withItem, slots, changes);
+  const capacityError = original.bulk ? bulkContainerError(original, next) : weightContainerError(original, next);
+  if (capacityError) throw new Error(capacityError);
   if (["grid", "slot"].includes(target.kind) && next.placements.get(item.id) !== target) {
     throw new Error(sbsI18n("swade-grid-inventory.UI.Thismovewouldinvalidateanequipment_90ffd47b72"));
   }
@@ -641,6 +910,7 @@ export function planMove(items, slots, item, target, original = buildState(items
     const equipped = {...placement, inactive};
     if (changes.has(id) || equipStatus(attached, equipped) !== attached.system?.equipStatus) changes.set(id, equipped);
   }
+  plannedInventories.set(changes, next);
   return changes;
 }
 

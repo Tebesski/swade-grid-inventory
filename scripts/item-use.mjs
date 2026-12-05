@@ -25,6 +25,11 @@ function hasMultipleUses(item) {
     && !!globalThis.game?.modules?.get("swade-better-consumables")?.active;
 }
 
+function usableControls(item) {
+  if (item?.type !== "consumable" || item.system.subtype !== "regular") return;
+  return game.modules.get("swade-better-usables")?.api?.getShortcutControls?.(item);
+}
+
 function availableUses(item) {
   const charges = item?.system.charges;
   const charge = charges?.default;
@@ -38,6 +43,22 @@ function availableUses(item) {
 
 export async function promptUseCharge(actor, source) {
   const item = actor.items.get(source.id);
+  const controls = usableControls(item);
+  if (controls) {
+    const use = controls.actions.find(action => action.key === "use");
+    if (use.disabled) throw new Error(sbsI18n("swade-grid-inventory.UI.hasnochargesremaining_096bb573f0", {p0: item.name}));
+    const flags = item.flags["swade-better-usables"] ?? item.flags["swade-better-consumables"];
+    if (item.system.charges.charges.length > 1 || flags?.coating || game.user.targets.size) return use.execute();
+    if (await foundry.applications.api.DialogV2.confirm({
+      classes: ["sbs-standard-swade-sheet"],
+      window: {title: `Use ${item.name}?`},
+      position: {width: 300},
+      content: `<p>${foundry.utils.escapeHTML(controls.summary)}</p>`,
+      yes: {label: sbsI18n("swade-grid-inventory.UI.Use_c36d819e7b")},
+      no: {label: sbsI18n("swade-grid-inventory.UI.Cancel_19766ed6cc")}
+    })) return use.execute();
+    return;
+  }
   const uses = availableUses(item);
   if (uses > 1) return useCharge(actor, item);
   const use = hasMultipleUses(item) && item.system.charges.charges.find(pool => pool.value >= 1)?.name;
@@ -50,6 +71,8 @@ export async function promptUseCharge(actor, source) {
 }
 
 export function useCharge(actor, source) {
+  const use = usableControls(actor.items.get(source.id))?.actions.find(action => action.key === "use");
+  if (use) return use.execute();
   return serialize(actor, async () => {
     const item = actor.items.get(source.id);
     availableUses(item);
@@ -63,6 +86,8 @@ export function useCharge(actor, source) {
 }
 
 export function rechargeItem(actor, source) {
+  const recharge = usableControls(actor.items.get(source.id))?.actions.find(action => action.key === "recharge");
+  if (recharge) return recharge.execute();
   return serialize(actor, async () => {
     const item = actor.items.get(source.id);
     const charges = item?.system.charges;

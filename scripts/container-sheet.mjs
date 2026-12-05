@@ -4,6 +4,7 @@ import {checkConfiguration, inventory, serialize, warn} from "./actions.mjs";
 import {CELL} from "./board.mjs";
 import {bindInventory} from "./interactions.mjs";
 import {playSound} from "./sounds.mjs";
+import {bulkTotals, formatBulk} from "./bulk.mjs";
 import {
   containerQuantityLabels, node, readInventoryScroll, renderAttachmentSlots, renderContainerList, renderGrid, restoreInventoryScroll, takeInventoryScroll
 } from "./view.mjs";
@@ -88,7 +89,9 @@ export function registerContainers() {
 }
 
 export function closeContainerTab(app) {
-  panels.get(app)?.cleanup?.();
+  const binding = panels.get(app);
+  binding?.observer?.disconnect();
+  binding?.cleanup?.();
   panels.delete(app);
 }
 
@@ -150,8 +153,28 @@ export function renderContainerTab(app, root) {
   }
   if (!panel) return;
   binding.panel = panel;
-  renderContents(binding, state ?? buildState([item], []), position);
+  binding.position = position;
   panels.set(app, binding);
+  refreshContents(binding, state);
+}
+
+function refreshContents(binding, state) {
+  const {panel, actor, item} = binding;
+  if (state && state === binding.state) return;
+  if (!panel.classList.contains("active")) {
+    if (binding.observer) return;
+    binding.observer = new panel.ownerDocument.defaultView.MutationObserver(() => {
+      if (panel.isConnected && panel.classList.contains("active")) refreshContents(binding, actor ? inventory(actor) : null);
+    });
+    binding.observer.observe(panel, {attributes: true, attributeFilter: ["class"]});
+    return;
+  }
+  binding.observer?.disconnect();
+  binding.observer = null;
+  const snapshot = state ?? buildState([item], []);
+  renderContents(binding, snapshot, binding.position);
+  binding.position = undefined;
+  binding.state = snapshot;
 }
 
 function renderContents(binding, state, position = readInventoryScroll(binding.panel)) {
@@ -173,11 +196,13 @@ function renderContents(binding, state, position = readInventoryScroll(binding.p
   const layout = node(doc, "div", "sgi-layout sgi-container-interior");
   layout.dataset.tooltipClass = "sbs-standard-swade-sheet";
   const summary = node(doc, "div", "sgi-container-summary");
-  const weight = node(doc, "span", "", sbsI18n("swade-grid-inventory.UI.Loadedweight_4e457c097e"));
-  weight.append(node(doc, "strong", "", `${format(loadedWeight(state, item))} ${unit}`));
+  const weight = node(doc, "span", "", sbsI18n(state.bulk ? "swade-grid-inventory.Bulk.Loaded" : "swade-grid-inventory.UI.Loadedweight_4e457c097e"));
+  weight.append(node(doc, "strong", "", state.bulk ? formatBulk(bulkTotals(state).loaded.get(item.id)) : `${format(loadedWeight(state, item))} ${unit}`));
   summary.append(weight);
   if (grid?.limit) {
-    const limit = node(doc, "span", "", `${format(contentsWeight(state, item.id))} / ${format(grid.limit)} ${unit}`);
+    const limit = node(doc, "span", "", state.bulk
+      ? `${formatBulk(bulkTotals(state).contents.get(item.id))} / ${formatBulk(grid.limit)} B`
+      : `${format(contentsWeight(state, item.id))} / ${format(grid.limit)} ${unit}`);
     limit.title = sbsI18n("swade-grid-inventory.UI.Contentscapacity_3afc08e845");
     summary.append(limit);
   }
@@ -211,11 +236,12 @@ export function refreshContainerSheets(item) {
   refreshes.add(actor.uuid);
   requestAnimationFrame(() => {
     refreshes.delete(actor.uuid);
-    const state = inventory(actor);
+    let state;
     for (const binding of panels.values()) {
       if (!binding.app.element?.isConnected || binding.actor?.uuid !== actor.uuid) continue;
+      state ??= inventory(actor);
       if (binding.equipped !== isEquipped(state, binding.item)) void binding.app.render();
-      else if (binding.panel?.isConnected) renderContents(binding, state);
+      else if (binding.panel?.isConnected) refreshContents(binding, state);
     }
   });
 }

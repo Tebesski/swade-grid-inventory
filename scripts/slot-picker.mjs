@@ -1,8 +1,9 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {matchesInventoryQuery} from "./model.mjs";
+import {inventorySearchTerms, inventorySearchText} from "./model.mjs";
 import {warn} from "./actions.mjs";
 
-export function openSlotPicker(anchor, label, items, choose, trigger = anchor) {
+export function openSlotPicker(anchor, label, items, choose, trigger = anchor,
+  {container = anchor.closest(".sgi-layout"), slot = anchor.closest("[data-sgi-slot]")} = {}) {
   const doc = anchor.ownerDocument;
   const win = doc.defaultView;
   const controller = new AbortController();
@@ -41,7 +42,7 @@ export function openSlotPicker(anchor, label, items, choose, trigger = anchor) {
       void choose(item).catch(warn);
     });
     grid.append(tile);
-    return [item, tile];
+    return {item, tile};
   });
   function position() {
     const rect = anchor.getBoundingClientRect();
@@ -53,10 +54,13 @@ export function openSlotPicker(anchor, label, items, choose, trigger = anchor) {
     panel.style.top = `${Math.max(4, Math.min(rect.top, win.innerHeight - height - 4))}px`;
   }
   function filter() {
+    const terms = inventorySearchTerms(search.value);
     let count = 0;
-    for (const [item, tile] of tiles) {
-      tile.hidden = !matchesInventoryQuery(item, search.value);
-      if (!tile.hidden) count++;
+    for (const entry of tiles) {
+      if (terms.length) entry.text ??= inventorySearchText(entry.item);
+      const hidden = terms.length > 0 && !terms.every(term => entry.text.includes(term));
+      if (entry.tile.hidden !== hidden) entry.tile.hidden = hidden;
+      if (!hidden) count++;
     }
     grid.hidden = count === 0;
     empty.hidden = count > 0;
@@ -82,7 +86,7 @@ export function openSlotPicker(anchor, label, items, choose, trigger = anchor) {
     grid.querySelector("button:not([hidden])")?.click();
   });
   doc.addEventListener("pointerdown", event => {
-    if (!panel.contains(event.target) && !anchor.closest("[data-sgi-slot]")?.contains(event.target)) close();
+    if (!panel.contains(event.target) && !slot?.contains(event.target)) close();
   }, {capture: true, signal});
   doc.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
@@ -93,7 +97,7 @@ export function openSlotPicker(anchor, label, items, choose, trigger = anchor) {
   }, {capture: true, signal});
   doc.addEventListener("scroll", position, {capture: true, signal});
   win.addEventListener("resize", position, {signal});
-  anchor.closest(".sgi-layout").append(panel);
+  (container ?? doc.body).append(panel);
   trigger.setAttribute("aria-expanded", "true");
   panel.showPopover();
   filter();

@@ -1,9 +1,9 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {
-  HANDS, baseSlots, canEquipInSlot, dimensions, findSpace, gridDrop, gridError, isGear, listDrop,
+  HANDS, baseSlots, canEquipInSlot, dimensions, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop,
   isNaturalWeapon, settings, slotOccupant, storageError
 } from "./model.mjs";
-import {belongsTo, canSplit, equip, grip, move, remove, retrieve, rotate, rotation, splitStack, store, stow, toggleEquip, warn} from "./actions.mjs";
+import {belongsTo, canSplit, duplicateItem, equip, grip, move, previewSwap, remove, retrieve, rotate, rotation, splitStack, store, stow, toggleEquip, trySwap, warn} from "./actions.mjs";
 import {editItem} from "./config.mjs";
 import {DROP_TARGETS, activePickup, cellAt, installPickup} from "./drag.mjs";
 import {playSound} from "./sounds.mjs";
@@ -11,6 +11,10 @@ import {openSlotPicker} from "./slot-picker.mjs";
 import {itemActions, promptUseCharge, rechargeItem, useAction, useCharge} from "./item-use.mjs";
 import {node} from "./view.mjs";
 import {cellKey} from "./container-shape.mjs";
+import {clipItemShape, itemShape, renderItemRotation} from "./item-shape.mjs";
+import {footprintOutlineMasks, shapeTierFrame} from "./footprint-tier.mjs";
+
+const inventoryViews = new WeakMap();
 
 function gridTarget(surface, point, item, rotated, offset = {x: 0, y: 0}) {
   const [width, height] = dimensions(item, rotated);
@@ -57,14 +61,13 @@ function slotChoices(slot, actor, state) {
   const choices = [];
   for (const item of items) {
     if (item.id === occupied?.id) continue;
-    const placement = {kind: "slot", slot: slot.id, rotated: rotation(state, item),
-      twoHands: HANDS.includes(slot.id) && !!state.placements.get(item.id)?.twoHands};
+    const placement = equipmentPlacement(item, slot.id, rotation(state, item), state.placements.get(item.id));
     if (canEquipInSlot(state, items, definitions, item, slot, placement)) choices.push(item);
   }
   return choices.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function itemChoices(item, actor, state, partyStorage) {
+function itemChoices(item, actor, state, partyStorage, removeItem) {
   if (!item) return [];
   const entries = [];
   const placement = state.placements.get(item.id);
@@ -79,6 +82,7 @@ function itemChoices(item, actor, state, partyStorage) {
   act(sbsI18n("swade-grid-inventory.UI.Inventorysettings_13c28b0dbd"), "sliders", () => editItem(item));
   if (!isNaturalWeapon(item)) act(sbsI18n("swade-grid-inventory.UI.Rotateitem_d00a90f9b2"), "rotate-right", () => rotate(actor, item));
   if (canSplit(item)) act("Split", "code-branch", () => splitStack(actor, item));
+  act(game.i18n.localize("SIDEBAR.Duplicate"), "copy", () => duplicateItem(actor, item));
   if (!partyStorage && !isNaturalWeapon(item) && state.stored.has(item.id)) {
     act(sbsI18n("swade-grid-inventory.UI.Retrieveitem_43b2c502ab"), "box-open", async () => {
       if ((await retrieve(actor, item)).kind === "grid") void playSound(item, "place");
@@ -96,7 +100,12 @@ function itemChoices(item, actor, state, partyStorage) {
       void playSound(item, "equip");
     });
   }
-  if (item.type === "weapon" && item.system.shots && game.settings.get("swade", "ammoManagement")) {
+  const combat = game.modules.get("swade-better-combat")?.api;
+  if (combat?.canUnloadMagazine?.(item))
+    act("Unload", "eject", () => combat.unloadMagazineShots(item));
+  if (combat?.canManageAmmo?.(item)) {
+    act("Manage ammunition", "right-to-bracket", () => combat.openReload(item));
+  } else if (item.type === "weapon" && item.system.shots && game.settings.get("swade", "ammoManagement")) {
     act(game.i18n.localize("SWADE.Reload"), "right-to-bracket", () => item.reload());
     const reload = CONFIG.SWADE.CONST.RELOAD_TYPE;
     if (item.getFlag("swade", "loadedAmmo") && item.usesAmmoFromInventory
@@ -104,8 +113,11 @@ function itemChoices(item, actor, state, partyStorage) {
       act(game.i18n.localize("SWADE.RemoveAmmo"), "right-from-bracket", () => item.removeAmmo());
     }
   }
+  if (combat?.canManageAttachments?.(item)) {
+    act(sbsI18n("swade-grid-inventory.UI.Attachments"), "wrench", () => combat.openAttachments(item));
+  }
   act(sbsI18n("swade-grid-inventory.UI.Showinchat_dbda69f506"), "comment", () => item.show());
-  act(sbsI18n("swade-grid-inventory.UI.Removeitem_5a89edf286"), "trash", () => remove(actor, item));
+  act(sbsI18n("swade-grid-inventory.UI.Removeitem_5a89edf286"), "trash", () => removeItem(item));
   return entries;
 }
 
@@ -119,19 +131,26 @@ function placementPreview(layout, item, target) {
   if (!slot && !grid) return;
   const id = CSS.escape(slot ? target.slot : target.container);
   const surface = layout.querySelector(slot ? `[data-sgi-slot="${id}"] .sgi-slot-surface` : `[data-sgi-grid="${id}"]`);
-  if (!surface || surface.closest("[hidden]")) return;
+  if (!surface || surface.closest("[hidden]") || surface.classList.contains("sgi-slot-icon-replace")) return;
   const doc = layout.ownerDocument;
-  const preview = node(doc, "span", slot ? "sgi-item-slot sgi-slot-landing" : "sgi-item-grid sgi-grid-landing");
+  const preview = node(doc, "span", slot ? "sgi-item sgi-item-slot sgi-slot-landing" : "sgi-item sgi-item-grid sgi-grid-landing");
   preview.setAttribute("aria-hidden", "true");
-  preview.classList.toggle("sgi-rotated", !!target.rotated);
+  renderItemRotation(preview, target.rotated);
   const art = node(doc, "img", "sgi-item-art");
   art.alt = "";
   art.src = item.img || "icons/svg/item-bag.svg";
   art.classList.toggle("sgi-fill-image", grid && !!settings(item).fillImage);
   preview.append(art);
+  if (item.system?.quantity > 1) preview.append(node(doc, "span", "sgi-qty", `×${item.system.quantity}`));
+  if (target.twoHands) preview.append(node(doc, "i", "sgi-item-mark fa-solid fa-hands"));
   game.modules.get("swade-better-money")?.api?.styleItemTier?.(item, {icon: preview});
   if (grid) {
-    const [width, height] = dimensions(item, target.rotated);
+    const shape = itemShape(settings(item), target.rotated);
+    const {width, height} = shape;
+    if (shape.runs) {
+      clipItemShape(preview, shape);
+      shapeTierFrame(preview, shape);
+    }
     const row = target.y - Number(surface.dataset.sgiGridTop) + 1;
     const column = target.x - Number(surface.dataset.sgiGridLeft) + 1;
     preview.style.gridArea = `${row} / ${column} / span ${height} / span ${width}`;
@@ -140,28 +159,52 @@ function placementPreview(layout, item, target) {
   return preview;
 }
 
+function previewChanges(doc, changes) {
+  const cleaners = [];
+  for (const view of inventoryViews.get(doc) ?? []) {
+    if (!view.layout.isConnected) continue;
+    const moving = new Set();
+    const landings = [];
+    for (const change of changes) {
+      if (change.item.actor?.uuid === view.actor.uuid) {
+        for (const tile of view.layout.querySelectorAll(`[data-sgi-item="${CSS.escape(change.item.id)}"]`)) {
+          const element = change.target ? tile : tile.closest("li") ?? tile;
+          element.classList.add(change.target ? "sgi-moving" : "sgi-removing");
+          moving.add(element);
+        }
+      }
+      if (change.actor?.uuid === view.actor.uuid && change.target) {
+        const preview = placementPreview(view.layout, change.item, change.target);
+        if (preview) landings.push(preview);
+      }
+    }
+    if (!moving.size && !landings.length) continue;
+    const clear = () => {
+      view.pending.delete(clear);
+      for (const element of moving) element.classList.remove("sgi-moving", "sgi-removing");
+      for (const landing of landings) landing.remove();
+    };
+    view.pending.add(clear);
+    cleaners.push(clear);
+  }
+  return () => { for (const clear of cleaners) clear(); };
+}
+
 export function bindInventory(layout, app, actor, state, editable, {partyStorage = false, dropRoot = layout} = {}) {
   const getTile = event => event.target.closest("[data-sgi-item]");
-  const getItem = tile => actor.items.get(tile?.dataset.sgiItem);
+  const getItem = tile => tile && !tile.closest(".sgi-moving, .sgi-removing") ? actor.items.get(tile.dataset.sgiItem) : undefined;
   const open = item => item.sheet?.render({force: true});
   const pending = new Set();
   async function place(item, action, source = layout.querySelector(`[data-sgi-item="${CSS.escape(item.id)}"]`)) {
     if (source?.classList.contains("sgi-moving")) return;
     let clear;
     try {
-      const target = await action(target => {
-        if (!layout.isConnected) return;
-        const preview = placementPreview(layout, item, target);
-        source?.classList.add("sgi-moving");
-        clear = () => {
-          pending.delete(clear);
-          preview?.remove();
-          source?.classList.remove("sgi-moving");
-        };
-        pending.add(clear);
+      const target = await action((target, changes) => {
+        clear = previewChanges(layout.ownerDocument, changes ?? [{item, actor, target}]);
       });
-      if (target.kind === "slot") void playSound(item, "equip");
-      if (target.kind === "grid") void playSound(item, "place");
+      if (target?.kind === "slot") void playSound(item, "equip");
+      if (target?.kind === "grid") void playSound(item, "place");
+      return target;
     } catch (error) {
       clear?.();
       throw error;
@@ -179,7 +222,8 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     const item = getItem(getTile(event));
     if (!item || event.button !== 0 || event.shiftKey) return;
     stopItemClick(event);
-    if (editable && item.system.charges?.hasCharges) {
+    const combat = game.modules.get("swade-better-combat")?.api;
+    if (editable && !combat?.isAmmunitionSupply?.(item) && item.system.charges?.hasCharges) {
       void promptUseCharge(actor, item).catch(warn);
     } else void open(item);
   });
@@ -193,8 +237,22 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     } else if (event.detail === 0) void open(item);
   });
   if (!editable) return;
+  const doc = layout.ownerDocument;
+  let views = inventoryViews.get(doc);
+  if (!views) inventoryViews.set(doc, views = new Set());
+  const view = {layout, actor, pending};
+  views.add(view);
+  async function removeItem(item) {
+    let clear;
+    try {
+      await remove(actor, item, current => { clear = previewChanges(doc, [{item: current}]); });
+    } catch (error) {
+      clear?.();
+      throw error;
+    }
+  }
   const drops = new AbortController();
-  const itemMenu = makeMenu(layout, "[data-sgi-item]", target => itemChoices(getItem(target), actor, state, partyStorage), {
+  const itemMenu = makeMenu(layout, "[data-sgi-item]", target => itemChoices(getItem(target), actor, state, partyStorage, removeItem), {
     eventName: "contextmenu", relative: "cursor", cssClass: "sgi-item-menu"
   });
   layout.addEventListener("click", event => {
@@ -214,25 +272,28 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   layout.addEventListener("keydown", event => {
     const item = getItem(getTile(event));
     if (!item || event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
-    const action = event.key === "Delete" ? remove : event.key.toLowerCase() === "r" ? rotate : null;
+    const action = event.key === "Delete" ? () => removeItem(item) : event.key.toLowerCase() === "r" ? () => rotate(actor, item) : null;
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
-    void action(actor, item).catch(warn);
+    void action().catch(warn);
   });
   const cancelPickup = installPickup(layout, getItem, state, actor);
 
   let highlighted;
   let preview;
+  let previewShape;
   let panePreview = new Set();
   const patternCells = new WeakMap();
   let cachedFit;
   let lastGridHover;
+  const swapsByPickup = new WeakMap();
   function clear() {
     highlighted?.classList.remove("sgi-drop-active", "sgi-drop-invalid");
     highlighted = null;
     preview?.remove();
     preview = null;
+    previewShape = null;
     for (const cell of panePreview) cell.classList.remove("sgi-pattern-preview");
     panePreview.clear();
     cachedFit = null;
@@ -246,7 +307,30 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   }
   dropRoot.addEventListener("dragover", event => {
     const pickup = activePickup(event);
-    const surface = dropSurface(event.target, pickup?.actor.uuid === actor.uuid ? pickup.item.id : undefined);
+    const tile = getTile(event);
+    const other = getItem(tile);
+    const combat = game.modules.get("swade-better-combat")?.api;
+    if (pickup && other && hoverFit(pickup.item, false, tile, () =>
+      combat?.isMagazineShotDrop?.(other, pickup.item) || combat?.isAmmunitionDrop?.(other, pickup.item)
+      || combat?.canDropAttachment?.(other, pickup.item))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (highlighted !== tile) {
+        clear();
+        highlighted = tile;
+        highlighted.classList.add("sgi-drop-active");
+      }
+      return;
+    }
+    let swap;
+    if (pickup && other && pickup.item !== other) {
+      let previews = swapsByPickup.get(pickup);
+      if (!previews) swapsByPickup.set(pickup, previews = new Map());
+      const key = `${other.id}:${pickup.rotated}`;
+      if (!previews.has(key)) previews.set(key, previewSwap(actor, pickup.item, other, pickup.rotated));
+      swap = previews.get(key);
+    }
+    const surface = swap ? tile : dropSurface(event.target, pickup?.actor.uuid === actor.uuid ? pickup.item.id : undefined);
     if (!surface || !event.dataTransfer?.types.includes("text/plain")) {
       clear();
       return;
@@ -258,8 +342,12 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       highlighted = surface;
       surface.classList.add("sgi-drop-active");
     }
-    if (!pickup) return;
-    const {item, rotated, offset} = pickup;
+    if (!pickup || swap) return;
+    const {rotated, offset} = pickup;
+    // Embedded item IDs can be identical on two actors. The hover candidate
+    // must not be allowed to pass through an unrelated destination item.
+    const duplicateId = pickup.actor.uuid !== actor.uuid && state.items.has(pickup.item.id);
+    const item = duplicateId ? externalPreview(pickup) : pickup.item;
     const nested = surface.dataset.sgiStowIn;
     if (nested) {
       const fit = hoverFit(item, rotated, nested, () => findSpace(state, item, rotated, nested));
@@ -286,7 +374,8 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     const error = !placement || gridError(state, item, placement);
     const target = placement ?? atPointer;
     surface.classList.toggle("sgi-drop-invalid", !!error);
-    const [width, height] = dimensions(item, target.rotated);
+    const shape = itemShape(settings(item), target.rotated);
+    const {width, height} = shape;
     if (surface.classList.contains("sgi-pattern-grid")) {
       let cells = patternCells.get(surface);
       if (!cells) {
@@ -297,10 +386,13 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
         patternCells.set(surface, cells);
       }
       const next = new Set();
-      const right = Math.min(target.x + width, grid.width);
-      const bottom = Math.min(target.y + height, grid.height);
-      for (let y = Math.max(0, target.y); y < bottom; y++) {
-        for (let x = Math.max(0, target.x); x < right; x++) {
+      for (let i = 0; i < (shape.runs?.length ?? height); i++) {
+        const run = shape.runs?.[i];
+        const y = target.y + (run?.y ?? i);
+        if (y < 0 || y >= grid.height) continue;
+        const left = target.x + (run?.x ?? 0);
+        const right = Math.min(left + (run?.length ?? width), grid.width);
+        for (let x = Math.max(0, left); x < right; x++) {
           const cell = cells.get(cellKey(x, y));
           if (!cell) continue;
           if (!panePreview.has(cell)) cell.classList.add("sgi-pattern-preview");
@@ -316,12 +408,29 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     if (!preview?.isConnected) {
       preview = node(layout.ownerDocument, "span", "sgi-placement-preview");
       surface.append(preview);
+      previewShape = null;
     }
     preview.style.setProperty("--sgi-preview-x", target.x - Number(surface.dataset.sgiGridLeft));
     preview.style.setProperty("--sgi-preview-y", target.y - Number(surface.dataset.sgiGridTop));
-    preview.style.setProperty("--sgi-preview-width", width);
-    preview.style.setProperty("--sgi-preview-height", height);
+    if (previewShape?.width !== width || previewShape.height !== height || previewShape.runs !== shape.runs) {
+      previewShape = shape;
+      preview.style.setProperty("--sgi-preview-width", width);
+      preview.style.setProperty("--sgi-preview-height", height);
+      clipItemShape(preview, shape);
+      if (shape.runs) preview.style.setProperty("--sgi-preview-outline", footprintOutlineMasks(shape).thick);
+      else preview.style.removeProperty("--sgi-preview-outline");
+      preview.classList.toggle("sgi-shaped-preview", !!shape.runs);
+    }
   }, {signal: drops.signal});
+
+  function externalPreview(pickup) {
+    if (!pickup.externalPreview) {
+      const {item} = pickup;
+      pickup.externalPreview = {id: foundry.utils.randomID(), name: item.name, type: item.type, isPhysicalItem: item.isPhysicalItem,
+        system: item.system, flags: item.flags, flagSource: item};
+    }
+    return pickup.externalPreview;
+  }
   dropRoot.addEventListener("dragleave", event => {
     if (!highlighted?.contains(event.relatedTarget)) clear();
   }, {signal: drops.signal});
@@ -342,12 +451,29 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       const local = Boolean(ownedPickup || belongsTo(actor, item));
       const listed = event.target.closest("[data-sgi-list-location]");
       const exchange = getItem(getTile(event));
+      const combat = game.modules.get("swade-better-combat")?.api;
+      if (exchange && combat?.isMagazineShotDrop?.(exchange, item)) {
+        await combat.promptMagazineShotDrop(exchange, item);
+        return;
+      }
+      if (exchange && combat?.isAmmunitionDrop?.(exchange, item)) {
+        await combat.promptAmmunitionDrop(exchange, item);
+        return;
+      }
+      if (exchange && combat?.canDropAttachment?.(exchange, item)) {
+        await combat.promptInstallAttachment(exchange, item);
+        return;
+      }
       if (local && listed && exchange && exchange.id !== item.id && !isNaturalWeapon(exchange)
         && state.placements.get(item.id)?.kind === "slot") {
         const origin = state.placements.get(item.id);
-        await place(exchange, onPlanned => move(actor, exchange, current => ({...origin,
-          rotated: rotation(current, exchange)}), {onPlanned}), pickup?.tile);
+        await place(exchange, onPlanned => move(actor, exchange, current => equipmentPlacement(exchange,
+          origin.slot, rotation(current, exchange), current.placements.get(exchange.id)), {onPlanned}), pickup?.tile);
         return;
+      }
+      if (exchange && !listed) {
+        const swapped = await place(item, onPlanned => trySwap(actor, item, exchange, pickup?.rotated, onPlanned), pickup?.tile);
+        if (swapped) return;
       }
       const surface = dropSurface(event.target, local ? item.id : undefined);
       if (!surface) return;
@@ -362,8 +488,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       const destination = (current, candidate) => {
         const rotated = pickup?.rotated ?? rotation(current, candidate);
         const slot = surface.dataset.sgiSlot;
-        if (slot) return {kind: "slot", slot, rotated,
-          twoHands: HANDS.includes(slot) && !!current.placements.get(candidate.id)?.twoHands};
+        if (slot) return equipmentPlacement(candidate, slot, rotated, local ? current.placements.get(candidate.id) : undefined);
         const list = surface.dataset.sgiContainerList;
         if (list) return listDrop(current, candidate, list, rotated);
         const nested = surface.dataset.sgiStowIn;
@@ -390,6 +515,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   dropRoot.addEventListener("sgi-inventory-drop", handleDrop, {signal: drops.signal});
 
   return () => {
+    views.delete(view);
     drops.abort();
     cancelPickup();
     clear();
