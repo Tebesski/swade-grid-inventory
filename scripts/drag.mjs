@@ -1,8 +1,9 @@
 import {dimensions, settings, usesExactGridDrop} from "./model.mjs";
+import {setArtworkFill} from "./artwork-fit.mjs";
 import {rotation} from "./actions.mjs";
 import {CELL} from "./board.mjs";
 import {playSound} from "./sounds.mjs";
-import {clipItemShape, itemShape, quarterTurns, renderItemRotation, turnItem} from "./item-shape.mjs";
+import {quarterTurns, renderItemRotation, turnItem} from "./item-shape.mjs";
 
 const drags = new WeakMap();
 const PICKUP_SCALE = 1.16;
@@ -14,19 +15,27 @@ export function activePickup(event) {
   return drag?.transfer === event.dataTransfer ? drag : undefined;
 }
 
-export function cellAt(event, surface) {
+export function cellAt(event, surface, pickup) {
   const rect = surface.getBoundingClientRect();
-  const columns = Number(surface.style.getPropertyValue("--sgi-columns"));
-  const rows = Number(surface.style.getPropertyValue("--sgi-rows"));
-  const style = surface.ownerDocument.defaultView.getComputedStyle(surface);
-  const gap = parseFloat(style.columnGap);
-  const padding = parseFloat(style.paddingLeft);
-  const offset = padding - gap / 2;
+  const metrics = pickup && (pickup.gridMetrics ??= new WeakMap());
+  let grid = metrics?.get(surface);
+  if (!grid) {
+    const style = surface.ownerDocument.defaultView.getComputedStyle(surface);
+    grid = {
+      columns: Number(surface.style.getPropertyValue("--sgi-columns")),
+      rows: Number(surface.style.getPropertyValue("--sgi-rows")),
+      offset: parseFloat(style.paddingLeft) - parseFloat(style.columnGap) / 2,
+      left: Number(surface.dataset.sgiGridLeft ?? 0),
+      top: Number(surface.dataset.sgiGridTop ?? 0)
+    };
+    metrics?.set(surface, grid);
+  }
+  const {columns, rows, offset, left, top} = grid;
   const index = (point, count, span) => Math.max(0, Math.min(count - 1,
     Math.floor((point - offset) * count / (span - 2 * offset))));
   return {
-    x: index(event.clientX - rect.left, columns, rect.width) + Number(surface.dataset.sgiGridLeft ?? 0),
-    y: index(event.clientY - rect.top, rows, rect.height) + Number(surface.dataset.sgiGridTop ?? 0)
+    x: index(event.clientX - rect.left, columns, rect.width) + left,
+    y: index(event.clientY - rect.top, rows, rect.height) + top
   };
 }
 
@@ -142,9 +151,7 @@ export function installPickup(layout, getItem, state, actor) {
       ghost.style.width = `${artWidth}px`;
       ghost.style.height = `${artHeight}px`;
       const preview = art.cloneNode();
-      const shape = itemShape(settings(item));
-      if (shape.runs) clipItemShape(preview, shape);
-      if (fromSlot && settings(item).fillImage) preview.classList.add("sgi-fill-image");
+      if (fromSlot || grid) setArtworkFill(preview, !!settings(item).fillImage);
       ghost.append(preview);
       doc.body.append(ghost);
       drags.set(doc, pickup);

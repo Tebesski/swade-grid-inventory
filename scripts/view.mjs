@@ -1,4 +1,5 @@
 import {t as sbsI18n} from "./i18n.mjs";
+import {setArtworkFill} from "./artwork-fit.mjs";
 import {bulkLimits, bulkTotals, formatBulk, wholeBulk} from "./bulk.mjs";
 import {CONTAINER, ID, MONEY, baseSlots, buildState, containerQuantities, contentsWeight, dimensions, inventorySearchTerms, inventorySearchText, loadedWeight, paperDollConfiguration, settings, slotOccupant, storageProfile} from "./model.mjs";
 import {inventory, rotation, warn} from "./actions.mjs";
@@ -19,6 +20,7 @@ const loadLabel = (state, item) => state.bulk ? formatBulk(bulkTotals(state).loa
 const selectedTabs = new WeakMap();
 const searchQueries = new WeakMap();
 const carriedScroll = new WeakMap();
+const boardColumns = new WeakMap();
 const bindings = new WeakMap();
 const patternTemplates = new WeakMap();
 const pendingScroll = new WeakMap();
@@ -56,9 +58,10 @@ export function takeInventoryScroll(app, panel) {
 }
 
 export function restoreInventoryScroll(panel, [outer, inner]) {
-  const viewport = panel.querySelector(scrollViewport);
-  if (inner) viewport?.scrollTo(...inner);
-  if (outer) panel.scrollTo(...outer);
+  // The newly mounted viewport already starts at the origin. Avoid forcing
+  // layout to set it to zero on the usual unscrolled render.
+  if (inner?.some(Boolean)) panel.querySelector(scrollViewport)?.scrollTo(...inner);
+  if (outer?.some(Boolean)) panel.scrollTo(...outer);
 }
 
 export function node(doc, tag, className, content) {
@@ -166,6 +169,31 @@ function itemTooltip(item, doc, rotated, containerName, weight, refresh = false)
     ${containerName ? `<p class="sgi-tooltip-container">${sbsI18n("swade-grid-inventory.UI.Container_6385ff4a0a", {p0: (escape(containerName))})}</p>` : ""}</div>`;
 }
 
+export function gridItemArtwork(art, shape, state, placement, item) {
+  const grid = state.grids.get(placement.container);
+  if (!grid?.cells) return art;
+  const entries = state.gridItems.get(placement.container);
+  const {x, y} = placement;
+  let rows;
+  for (let row = 0; row < shape.height; row++) {
+    for (let column = 0; column < shape.width; column++) {
+      const index = grid.cells[(y + row) * grid.width + x + column];
+      const neighbor = index && entries[index - 1].item;
+      if (!neighbor || neighbor === item) continue;
+      rows ??= Array.from({length: shape.height}, () => Array(shape.width).fill("#"));
+      rows[row][column] = ".";
+    }
+  }
+  if (!rows) return art;
+  for (const {x, y, length} of shape.runs) rows[y].fill("#", x, x + length);
+  const visible = itemShape({...shape, footprint: rows.map(row => row.join(""))});
+  if (!visible.runs) return art;
+  const layer = node(art.ownerDocument, "span", "sgi-grid-art");
+  clipItemShape(layer, visible);
+  layer.append(art);
+  return layer;
+}
+
 function tile(doc, item, state, editable, variant, region, iconsOnly = false, insideContainerSheet = false) {
   const place = state.placements.get(item.id);
   const turned = rotation(state, item);
@@ -173,11 +201,16 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
     const icon = node(doc, "span", `sgi-item sgi-item-${variant} sgi-icons-only`);
     icon.setAttribute("aria-hidden", "true");
     renderItemRotation(icon, turned);
-    icon.append(image(doc, item.img, "sgi-item-art"));
+    const art = image(doc, item.img, "sgi-item-art");
+    icon.append(art);
     if (region) {
+      setArtworkFill(art, !!settings(item).fillImage);
       const shape = itemShape(settings(item), turned);
       const {width, height} = shape;
-      if (shape.runs) clipItemShape(icon, shape);
+      if (shape.runs) {
+        icon.classList.add("sgi-shape-art");
+        icon.append(gridItemArtwork(art, shape, state, place, item));
+      }
       icon.style.gridArea = `${place.y - region.y + 1} / ${place.x - region.x + 1} / span ${height} / span ${width}`;
     }
     return icon;
@@ -218,15 +251,21 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   if (place?.twoHands) control.append(node(doc, "i", "sgi-item-mark fa-solid fa-hands"));
   if (variant === "grid") {
     if (item.type === CONTAINER) control.dataset.sgiStowIn = item.id;
-    art.classList.toggle("sgi-fill-image", !!settings(item).fillImage);
+    setArtworkFill(art, !!settings(item).fillImage);
     const shape = itemShape(settings(item), turned);
     const {width, height} = shape;
     if (shape.runs) {
-      clipItemShape(control, shape);
+      clipItemShape(control, shape, "--sgi-footprint-clip");
       shapeTierFrame(control, shape);
-      control.classList.add("sgi-shaped-item");
+      control.classList.add("sgi-shaped-item", "sgi-shape-art");
+      control.prepend(gridItemArtwork(art, shape, state, place, item));
+      const hit = node(doc, "span", "sgi-footprint-hit");
+      hit.setAttribute("aria-hidden", "true");
+      control.append(hit);
       control.addEventListener("focus", () => {
-        control.style.setProperty("--sgi-focus-outline", footprintOutlineMasks(shape).thick);
+        if (!control.style.getPropertyValue("--sgi-item-outline")) {
+          control.style.setProperty("--sgi-item-outline", footprintOutlineMasks(shape).thick);
+        }
       }, {once: true});
     }
     control.style.gridArea = `${place.y - region.y + 1} / ${place.x - region.x + 1} / span ${height} / span ${width}`;
@@ -555,7 +594,10 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   const unplaced = node(doc, "section", "sgi-storage-body");
   const stored = node(doc, "section", "sgi-storage-body sgi-other-items");
   const populate = {
-    carried: () => renderCarried(carried, state, editable),
+    carried: () => {
+      renderCarried(carried, state, editable);
+      board = observeBoard(carried, state, app, restoreCarriedScroll);
+    },
     unplaced: () => unplaced.append(renderItemList(doc, state, unplacedItems, editable,
       sbsI18n("swade-grid-inventory.UI.Nounplaceditems_5a5a84d03b"))),
     stored: () => {
@@ -628,11 +670,10 @@ function renderStorage(doc, app, actor, state, editable, summary) {
       tab.tabIndex = active ? 0 : -1;
       panel.hidden = !active;
     }
-    if (key === "carried") mountBoard();
+    if (key === "carried") restoreCarriedScroll();
   }
-  function mountBoard() {
-    if (carried.hidden || !carried.isConnected) return;
-    board ??= observeBoard(carried, state);
+  function restoreCarriedScroll() {
+    if (carried.hidden || !carried.isConnected || (board && !boardColumns.has(app))) return;
     const position = carriedScroll.get(app);
     if (position) {
       carriedScroll.delete(app);
@@ -714,29 +755,41 @@ function renderStorage(doc, app, actor, state, editable, summary) {
     filterPanel(selectedTabs.get(app), inventorySearchTerms(search.value));
   });
   select(selectedTabs.get(app) ?? "carried");
-  return {storage, mountBoard, disconnect: () => board?.disconnect()};
+  return {storage, restoreCarriedScroll, disconnect: () => board?.disconnect()};
 }
 
-function observeBoard(layout, state) {
+function observeBoard(layout, state, app, onArrange) {
   const viewport = layout.querySelector(".sgi-board-viewport");
   if (!viewport) return null;
   const board = viewport.firstElementChild;
   const regions = [...board.children];
+  if (regions.length === 1) {
+    const {width, height} = displayedShape(state.grids.get(regions[0].dataset.sgiGrid));
+    regions[0].style.gridArea = `1 / 1 / span ${height} / span ${width}`;
+    return null;
+  }
   const grids = regions.map(region => displayedShape(state.grids.get(region.dataset.sgiGrid)));
   let lastColumns;
-  const arrange = () => {
-    if (!viewport.clientWidth) return;
-    const gap = parseFloat(board.ownerDocument.defaultView.getComputedStyle(board).columnGap);
-    const columns = Math.floor((viewport.clientWidth + gap) / (CELL + gap));
+  const arrange = columns => {
     if (lastColumns === columns) return;
     lastColumns = columns;
     packGrids(grids, columns).forEach(({x, y, width, height}, index) => {
       regions[index].style.gridArea = `${y + 1} / ${x + 1} / span ${height} / span ${width}`;
     });
   };
-  const observer = new ResizeObserver(arrange);
+  // Apply the last measured width while detached. On the first mount, use the
+  // widest section until ResizeObserver supplies the actual viewport width.
+  arrange(boardColumns.get(app) ?? 0);
+  const observer = new viewport.ownerDocument.defaultView.ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width;
+    if (!width) return;
+    const gap = parseFloat(board.ownerDocument.defaultView.getComputedStyle(board).columnGap) || 0;
+    const columns = Math.floor((width + gap) / (CELL + gap));
+    boardColumns.set(app, columns);
+    arrange(columns);
+    onArrange();
+  });
   observer.observe(viewport);
-  arrange();
   return observer;
 }
 
@@ -791,7 +844,7 @@ export function renderInventory(app, root) {
   const carried = renderStorage(doc, app, actor, state, editable, summary);
   layout.append(doll, carried.storage);
   native.before(layout);
-  carried.mountBoard();
+  carried.restoreCarriedScroll();
   restoreInventoryScroll(tab, position);
   restoreSearchFocus(app, layout);
   const cleanup = bindInventory(layout, app, actor, state, editable);
@@ -817,7 +870,7 @@ export function renderContainerInventory(app, target, { includes } = {}) {
   const carried = renderStorage(doc, app, actor, state, editable);
   layout.append(slots, carried.storage);
   target.append(layout);
-  carried.mountBoard();
+  carried.restoreCarriedScroll();
   restoreSearchFocus(app, layout);
   const cleanup = bindInventory(layout, app, actor, state, editable);
   bindings.set(app, () => { carried.disconnect(); cleanup?.(); });

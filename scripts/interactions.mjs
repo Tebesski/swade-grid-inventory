@@ -1,4 +1,5 @@
 import {t as sbsI18n} from "./i18n.mjs";
+import {setArtworkFill} from "./artwork-fit.mjs";
 import {
   HANDS, baseSlots, canEquipInSlot, dimensions, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop,
   isNaturalWeapon, settings, slotOccupant, storageError
@@ -9,7 +10,7 @@ import {DROP_TARGETS, activePickup, cellAt, installPickup} from "./drag.mjs";
 import {playSound} from "./sounds.mjs";
 import {openSlotPicker} from "./slot-picker.mjs";
 import {itemActions, promptUseCharge, rechargeItem, useAction, useCharge} from "./item-use.mjs";
-import {node} from "./view.mjs";
+import {gridItemArtwork, node} from "./view.mjs";
 import {cellKey} from "./container-shape.mjs";
 import {clipItemShape, itemShape, renderItemRotation} from "./item-shape.mjs";
 import {footprintOutlineMasks, shapeTierFrame} from "./footprint-tier.mjs";
@@ -125,13 +126,13 @@ function fallbackError(state, item, container) {
   return storageError(state, item, container) || `No space for ${item.name} in ${state.grids.get(container).item.name}.`;
 }
 
-function placementPreview(layout, item, target) {
+function placementPreview(layout, item, target, state) {
   const slot = target.kind === "slot";
   const grid = target.kind === "grid";
   if (!slot && !grid) return;
   const id = CSS.escape(slot ? target.slot : target.container);
   const surface = layout.querySelector(slot ? `[data-sgi-slot="${id}"] .sgi-slot-surface` : `[data-sgi-grid="${id}"]`);
-  if (!surface || surface.closest("[hidden]") || surface.classList.contains("sgi-slot-icon-replace")) return;
+  if (!surface || surface.closest("[hidden]")) return;
   const doc = layout.ownerDocument;
   const preview = node(doc, "span", slot ? "sgi-item sgi-item-slot sgi-slot-landing" : "sgi-item sgi-item-grid sgi-grid-landing");
   preview.setAttribute("aria-hidden", "true");
@@ -139,7 +140,7 @@ function placementPreview(layout, item, target) {
   const art = node(doc, "img", "sgi-item-art");
   art.alt = "";
   art.src = item.img || "icons/svg/item-bag.svg";
-  art.classList.toggle("sgi-fill-image", grid && !!settings(item).fillImage);
+  if (grid) setArtworkFill(art, !!settings(item).fillImage);
   preview.append(art);
   if (item.system?.quantity > 1) preview.append(node(doc, "span", "sgi-qty", `×${item.system.quantity}`));
   if (target.twoHands) preview.append(node(doc, "i", "sgi-item-mark fa-solid fa-hands"));
@@ -148,8 +149,10 @@ function placementPreview(layout, item, target) {
     const shape = itemShape(settings(item), target.rotated);
     const {width, height} = shape;
     if (shape.runs) {
-      clipItemShape(preview, shape);
+      clipItemShape(preview, shape, "--sgi-footprint-clip");
+      preview.classList.add("sgi-shape-art");
       shapeTierFrame(preview, shape);
+      preview.prepend(gridItemArtwork(art, shape, state, target, item));
     }
     const row = target.y - Number(surface.dataset.sgiGridTop) + 1;
     const column = target.x - Number(surface.dataset.sgiGridLeft) + 1;
@@ -174,7 +177,7 @@ function previewChanges(doc, changes) {
         }
       }
       if (change.actor?.uuid === view.actor.uuid && change.target) {
-        const preview = placementPreview(view.layout, change.item, change.target);
+        const preview = placementPreview(view.layout, change.item, change.target, view.state);
         if (preview) landings.push(preview);
       }
     }
@@ -240,7 +243,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   const doc = layout.ownerDocument;
   let views = inventoryViews.get(doc);
   if (!views) inventoryViews.set(doc, views = new Set());
-  const view = {layout, actor, pending};
+  const view = {layout, actor, state, pending};
   views.add(view);
   async function removeItem(item) {
     let clear;
@@ -299,6 +302,16 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     cachedFit = null;
     lastGridHover = null;
   }
+  function highlight(surface, item) {
+    if (surface === highlighted) return;
+    clear();
+    highlighted = surface;
+    if (item && surface.classList.contains("sgi-shaped-item") && !surface.style.getPropertyValue("--sgi-item-outline")) {
+      const shape = itemShape(settings(item), rotation(state, item));
+      surface.style.setProperty("--sgi-item-outline", footprintOutlineMasks(shape).thick);
+    }
+    surface.classList.add("sgi-drop-active");
+  }
   function hoverFit(item, rotated, position, fit) {
     if (!cachedFit || cachedFit.item !== item || cachedFit.rotated !== rotated || cachedFit.position !== position) {
       cachedFit = {item, rotated, position, target: fit()};
@@ -315,11 +328,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       || combat?.canDropAttachment?.(other, pickup.item))) {
       event.preventDefault();
       event.stopPropagation();
-      if (highlighted !== tile) {
-        clear();
-        highlighted = tile;
-        highlighted.classList.add("sgi-drop-active");
-      }
+      highlight(tile, other);
       return;
     }
     let swap;
@@ -337,11 +346,8 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     }
     event.preventDefault();
     event.stopPropagation();
-    if (surface !== highlighted) {
-      clear();
-      highlighted = surface;
-      surface.classList.add("sgi-drop-active");
-    }
+    const point = pickup && surface.dataset.sgiGrid ? cellAt(event, surface, pickup) : null;
+    highlight(surface, surface === tile ? other : undefined);
     if (!pickup || swap) return;
     const {rotated, offset} = pickup;
     // Embedded item IDs can be identical on two actors. The hover candidate
@@ -360,8 +366,8 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       surface.classList.toggle("sgi-drop-invalid", !!error);
       return;
     }
-    if (!surface.dataset.sgiGrid) return;
-    const atPointer = gridTarget(surface, cellAt(event, surface), item, rotated, offset);
+    if (!point) return;
+    const atPointer = gridTarget(surface, point, item, rotated, offset);
     if (lastGridHover?.item === item && lastGridHover.rotated === rotated
       && lastGridHover.x === atPointer.x && lastGridHover.y === atPointer.y) return;
     lastGridHover = {item, rotated, x: atPointer.x, y: atPointer.y};

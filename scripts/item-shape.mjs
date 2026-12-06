@@ -63,9 +63,9 @@ function compile(width, height, pattern) {
 
 // Join each filled run to the origin with a retraced segment. Even-odd
 // clipping preserves holes and disconnected cells, including pointer hit tests.
-export function clipItemShape(element, shape) {
+export function clipItemShape(element, shape, property = "clip-path") {
   if (!shape.runs) {
-    element.style.removeProperty("clip-path");
+    element.style.removeProperty(property);
     return;
   }
   let clip = clips.get(shape);
@@ -79,7 +79,7 @@ export function clipItemShape(element, shape) {
     clip = `polygon(evenodd, ${points.join(", ")})`;
     clips.set(shape, clip);
   }
-  element.style.clipPath = clip;
+  element.style.setProperty(property, clip);
   const top = shape.runs.findLast(run => run.y === shape.runs[0].y);
   const bottom = shape.runs.at(-1);
   element.style.setProperty("--sgi-shape-top", `${top.y / shape.height * 100}%`);

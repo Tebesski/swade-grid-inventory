@@ -4,6 +4,8 @@ const ID = "swade-grid-inventory";
 const EPSILON = 1e-8;
 const data = item => item.flags?.[ID]?.item ?? {};
 const nonnegative = value => Math.max(0, Number(value) || 0);
+const weightUnit = () => globalThis.game?.settings?.get("swade", "weightUnit") ?? "imperial";
+const useEquippedWeight = () => globalThis.game?.settings?.get(ID, "equippedWeight") !== false;
 
 export function bulkEnabled() {
   return globalThis.game?.settings?.get(ID, "bulkEnabled") === true;
@@ -22,7 +24,7 @@ export function parseBulk(value) {
   return Number.isSafeInteger(number) && number >= 0 ? number : NaN;
 }
 
-export function weightToBulk(value, unit = globalThis.game?.settings?.get("swade", "weightUnit")) {
+export function weightToBulk(value, unit = weightUnit()) {
   const pounds = nonnegative(value) * (unit === "metric" ? 2.20462262185 : 1);
   if (pounds < 0.1 - EPSILON) return 0;
   if (pounds < 5 - EPSILON) return 0.1;
@@ -30,18 +32,22 @@ export function weightToBulk(value, unit = globalThis.game?.settings?.get("swade
 }
 
 export function bulkValue(item, equipped = false) {
+  return itemBulk(item, equipped && useEquippedWeight());
+}
+
+function itemBulk(item, equipped, unit) {
   if (item.type === "weapon" && item.flags?.[ID]?.naturalWeapon) return 0;
   const config = data(item).bulk ?? {};
   const base = parseBulk(config.value);
-  const normal = Number.isFinite(base) ? base : weightToBulk(item.system?.weight);
-  if (!equipped || globalThis.game?.settings?.get(ID, "equippedWeight") === false) return normal;
+  const normal = Number.isFinite(base) ? base : weightToBulk(item.system?.weight, unit);
+  if (!equipped) return normal;
   const alternate = parseBulk(config.equipped);
   if (Number.isFinite(alternate)) return alternate;
   const weight = item.flags?.[ID]?.equippedWeight;
-  if (weight != null) return weightToBulk(weight);
+  if (weight != null) return weightToBulk(weight, unit);
   if (Number.isFinite(base)) return item.type === "armor"
     ? normal === 0.1 ? 0.1 : Math.ceil(normal / 2) : normal;
-  return item.type === "armor" ? weightToBulk(Math.ceil(nonnegative(item.system?.weight) / 2)) : normal;
+  return item.type === "armor" ? weightToBulk(Math.ceil(nonnegative(item.system?.weight) / 2), unit) : normal;
 }
 
 export function bulkCapacity(container) {
@@ -66,8 +72,8 @@ function directlyEquipped(state, item) {
     && state.occupants.get(placement.slot)?.id === item.id;
 }
 
-function ownBulk(item, equipped) {
-  return bulkValue(item, equipped) * nonnegative(item.system?.quantity ?? 1)
+function ownBulk(item, equipped, unit) {
+  return itemBulk(item, equipped, unit) * nonnegative(item.system?.quantity ?? 1)
     / Math.max(1, nonnegative(data(item).bulk?.per ?? 1));
 }
 
@@ -84,7 +90,7 @@ function discountedContents(state, item, value) {
 // deltas before checking capacity so a shared ancestor sees the net change.
 export function bulkLeafStorageError(state, item, grid) {
   const origin = state.placements.get(item.id);
-  const amount = ownBulk(item, false);
+  const amount = ownBulk(item, false, weightUnit());
   const totals = bulkTotals(state);
   const previous = origin?.kind === "grid" ? totals.loaded.get(item.id) : 0;
   if (origin?.container === grid.item.id && Math.abs(amount - previous) <= EPSILON) return "";
@@ -113,6 +119,7 @@ export function bulkLeafStorageError(state, item, grid) {
 // stack or container boundaries: splitting stacks and nesting bags must not erase L.
 export function bulkTotals(state) {
   if (state.bulkTotals) return state.bulkTotals;
+  const unit = weightUnit(), equippedWeight = useEquippedWeight();
   const loaded = new Map(), contents = new Map(), visiting = new Set();
   function visit(item) {
     if (loaded.has(item.id)) return loaded.get(item.id);
@@ -122,7 +129,7 @@ export function bulkTotals(state) {
     const equipped = state.occupants.get(slot)?.id === item.id && (item.type !== "armor"
       || state.equipStatuses.get(item.id) === 3
         && !["main-hand", "off-hand"].includes(slot) && !state.attachmentSlots.has(slot));
-    let own = ownBulk(item, equipped);
+    let own = ownBulk(item, equipped && equippedWeight, unit);
     const inside = (state.gridItems.get(item.id) ?? []).reduce((sum, entry) => sum + visit(entry.item), 0);
     const attached = state.attachedItems.get(item.id) ?? [];
     if (attached.length) {
@@ -133,8 +140,7 @@ export function bulkTotals(state) {
     const attachments = attached.reduce((sum, child) => sum + visit(child), 0);
     contents.set(item.id, inside);
     visiting.delete(item.id);
-    const ignoreMounted = equipped && data(item).weightlessMounted
-      && globalThis.game?.settings?.get(ID, "equippedWeight") !== false;
+    const ignoreMounted = equipped && equippedWeight && data(item).weightlessMounted;
     const total = own + (ignoreMounted ? 0 : attachments) + discountedContents(state, item, inside);
     loaded.set(item.id, total);
     return total;

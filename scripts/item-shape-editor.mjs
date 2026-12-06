@@ -1,4 +1,5 @@
 import {a, t} from "./i18n.mjs";
+import {setArtworkFill} from "./artwork-fit.mjs";
 import {CELL} from "./board.mjs";
 import {MAX_GRID_SIZE, gridSize, traceCells} from "./container-shape.mjs";
 import {clipItemShape, itemShape} from "./item-shape.mjs";
@@ -39,7 +40,7 @@ export function bindItemShapeEditor(root, item, config) {
   function render() {
     const {x, y, width, height} = box;
     place(preview, {left: x, top: y, width, height});
-    clipItemShape(preview, itemShape({...box, footprint: pattern}));
+    clipItemShape(preview, itemShape({...box, footprint: pattern}), "--sgi-footprint-clip");
     for (const handle of handles) {
       const side = handle.dataset.corner;
       place(handle, {left: x + (side.includes("e") ? width : 0), top: y + (side.includes("s") ? height : 0)});
@@ -76,7 +77,7 @@ export function bindItemShapeEditor(root, item, config) {
     } else render();
   }
   for (const field of [widthField, heightField]) field.addEventListener("change", readDimensions);
-  const updateFill = () => image.classList.toggle("sgi-fill-image", fill.checked);
+  const updateFill = () => setArtworkFill(image, fill.checked);
   fill.addEventListener("input", updateFill);
   canvas.addEventListener("contextmenu", event => { event.preventDefault(); event.stopPropagation(); });
 

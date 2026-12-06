@@ -4,6 +4,7 @@ import {node, renderGridSurface} from "./view.mjs";
 import {CELL} from "./board.mjs";
 import {displayedShape} from "./container-shape.mjs";
 import {clipItemShape, renderItemRotation} from "./item-shape.mjs";
+import {setArtworkFill} from "./artwork-fit.mjs";
 import {playFileSound} from "./sounds.mjs";
 import {adjacentTokens, isLootToken} from "./loot-model.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
@@ -132,7 +133,7 @@ class LootWindow extends ApplicationV2 {
     image.src = item.img || "icons/svg/item-bag.svg";
     image.alt = "";
     image.draggable = false;
-    if (grid && item.fillImage) image.classList.add("sgi-fill-image");
+    if (grid) setArtworkFill(image, item.fillImage);
     open.append(image);
     if (!grid) open.append(node(doc, "span", "sgi-loot-name", item.name));
     open.addEventListener("click", () => void this.inspect(item).catch(warn));

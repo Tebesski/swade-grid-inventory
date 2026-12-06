@@ -593,7 +593,7 @@ function occupyCells(grid, item, {x, y, rotated}, index) {
   }
 }
 
-function cellError(entries, grid, item, {x, y, rotated}) {
+function cellError(entries, grid, item, {x, y, rotated}, replacedId) {
   const {width, height, runs} = itemShape(settings(item), rotated);
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x + width > grid.width || y + height > grid.height) {
     return `This item extends beyond ${grid.item.name}.`;
@@ -614,7 +614,10 @@ function cellError(entries, grid, item, {x, y, rotated}) {
       const start = (y + (run?.y ?? i)) * grid.width + x + (run?.x ?? 0);
       for (let at = start; at < start + (run?.length ?? width); at++) {
         const index = grid.cells[at];
-        if (index && index < first && entries[index - 1].item.id !== item.id) first = index;
+        if (index && index < first) {
+          const id = entries[index - 1].item.id;
+          if (id !== item.id && id !== replacedId) first = index;
+        }
       }
     }
     if (first !== Infinity) return `That space is occupied by ${entries[first - 1].item.name}.`;
@@ -728,14 +731,32 @@ export function swapPlacements(state, slots, item, other, rotated) {
   const origin = state.placements.get(item.id);
   const destination = state.placements.get(other.id);
   if (![origin, destination].every(placement => placement?.kind === "grid" || placement?.kind === "slot")) return null;
-  for (const target of replacementPlacements(item, origin, destination, rotated)) {
-    for (const back of replacementPlacements(other, destination, origin)) {
+  const targets = replacementPlacements(item, origin, destination, rotated)
+    .filter(placement => replacementFits(state, item, other, placement));
+  if (!targets.length) return null;
+  const returns = replacementPlacements(other, destination, origin)
+    .filter(placement => replacementFits(state, other, item, placement));
+  if (!returns.length) return null;
+  const items = [...state.items.values()];
+  for (const target of targets) {
+    for (const back of returns) {
       const changes = new Map([[item.id, target], [other.id, back]]);
-      const next = validateExchange(state, slots, [...state.items.values()], changes);
+      const next = validateExchange(state, slots, items, changes);
       if (next) return {changes, next};
     }
   }
   return null;
+}
+
+// Test capacity-independent constraints before rebuilding the actor for each
+// possible rotation. Full validation still checks both replacements together.
+export function replacementFits(state, item, replaced, placement) {
+  if (placement.kind === "slot") {
+    const slot = state.slots.get(placement.slot) ?? state.attachmentSlots.get(placement.slot);
+    return !!slot && fitsSlot(item, slot);
+  }
+  const grid = state.grids.get(placement.container);
+  return !!grid && (grid.list || !cellError(state.gridItems.get(placement.container), grid, item, placement, replaced.id));
 }
 
 export function replacementPlacements(item, origin, destination, rotated = origin.rotated) {

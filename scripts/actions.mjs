@@ -3,7 +3,7 @@ import {
   CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
   findSpace, fitListContents, gridError, isGear, planMove,
   containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, plannedInventory, readPlacement,
-  replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
+  replacementFits, replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
 } from "./model.mjs";
 import {playSound} from "./sounds.mjs";
 import {bulkContainerError, bulkEnabled, bulkMaximumError} from "./bulk.mjs";
@@ -240,11 +240,11 @@ function preservesContents(next, imported) {
   });
 }
 
-function exchangeInto(actor, before, outgoing, incoming, from, to, rotated) {
+function exchangeInto(actor, before, outgoing, incoming, placements) {
   const leaving = new Set(outgoing.sourceIds);
   const items = [...actor.items.contents.filter(item => !leaving.has(item.id)), ...incoming.candidates];
   const item = incoming.candidates[0];
-  for (const target of replacementPlacements(item, from, to, rotated)) {
+  for (const target of placements) {
     const next = validateExchange(before, baseSlots(actor), items, new Map([[item.id, target]]));
     if (!next || !preservesContents(next, incoming) || bulkMaximumError(actor, before, next)) continue;
     return target;
@@ -269,11 +269,17 @@ function planSwap(actor, item, other, rotated) {
   const from = source.placements.get(item.id);
   const to = destination.placements.get(other.id);
   if (from?.kind !== "grid" || to?.kind !== "grid") return null;
+  const targets = replacementPlacements(item, from, to, rotated)
+    .filter(placement => replacementFits(destination, item, other, placement));
+  if (!targets.length) return null;
+  const returns = replacementPlacements(other, to, from)
+    .filter(placement => replacementFits(source, other, item, placement));
+  if (!returns.length) return null;
   const incoming = copyItems(item);
   const outgoing = copyItems(other);
-  const target = exchangeInto(actor, destination, outgoing, incoming, from, to, rotated);
+  const target = exchangeInto(actor, destination, outgoing, incoming, targets);
   if (!target) return null;
-  const back = exchangeInto(origin, source, incoming, outgoing, to, from);
+  const back = exchangeInto(origin, source, incoming, outgoing, returns);
   return back && {target, back, incoming, outgoing};
 }
 
