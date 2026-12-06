@@ -1,11 +1,11 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {canConfigureItem, editItem, registerSettings} from "./config.mjs";
-import {button, closeInventory, refreshCoatingIcons, renderInventory, saveInventoryScroll, skipNativeGearRows} from "./view.mjs";
+import {button, closeInventory, refreshCoatingIcons, renderContainerInventory, renderInventory, saveInventoryScroll, skipNativeGearRows} from "./view.mjs";
 import {getBulkLoad, installWeight, registerWeight, renderEquippedWeight} from "./weight.mjs";
 import {ContainerSheet, closeContainerTab, refreshContainerSheets, registerContainers, renderContainerTab} from "./container-sheet.mjs";
 import {partyStorage} from "./party-storage.mjs";
 import {bulkValue} from "./bulk.mjs";
-import {matchesFlag} from "./model.mjs";
+import {buildState, CONTAINER, inventoryParent, isGear, isNaturalWeapon, matchesFlag, registerStorageType, settings} from "./model.mjs";
 import {playSound} from "./sounds.mjs";
 import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
 import {renderNaturalWeapon} from "./natural-weapons.mjs";
@@ -21,7 +21,9 @@ Hooks.once("init", () => {
   registerSettings();
   registerWeight();
   registerContainers();
-  game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker};
+  game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker,
+    containerStorage: Object.freeze({buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
+      isGear, isNaturalWeapon, isContainer: item => item.type === CONTAINER || !!settings(item).container?.enabled})};
 });
 
 Hooks.once("setup", () => { if (game.system.id === "swade") installWeight(); });
