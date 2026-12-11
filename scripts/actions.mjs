@@ -1,7 +1,7 @@
 import {t as sbsI18n, a as sbsI18nAttribute} from "./i18n.mjs";
 import {
   CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
-  findSpace, fitListContents, gridError, isGear, planMove,
+  findSpace, fitListContents, fitsSlot, gridError, isGear, planMove,
   containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, plannedInventory, readPlacement,
   replacementFits, replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
 } from "./model.mjs";
@@ -689,19 +689,67 @@ export async function remove(actor, item, onPlanned) {
   });
 }
 
-export function checkConfiguration(actor, slots, edited) {
+export function checkConfiguration(actor, slots, edited, {relocateAttachments = false} = {}) {
   const original = inventory(actor);
   const items = actor.items.contents.map(item => item.id === edited?.id ? edited : item);
   const changes = original.grids.get(edited?.id)?.list && settings(edited).container?.layout !== "list"
     ? fitListContents(items, slots, original, edited.id) : new Map();
-  const next = buildState(items, slots, changes);
+  let next = buildState(items, slots, changes);
+  if (relocateAttachments && edited) {
+    for (const [id, placement] of original.placements) {
+      if (placement.kind !== "slot" || next.placements.has(id)
+        || original.attachmentSlots.get(placement.slot)?.parent.id !== edited.id) continue;
+      const child = original.items.get(id);
+      const slot = next.attachmentSlots.get(placement.slot);
+      if (slot && fitsSlot(child, slot)) continue;
+      const rotated = rotation(original, child);
+      const destination = findSpace(next, child, rotated, edited.id) ?? findSpace(next, child, rotated);
+      changes.set(id, destination ?? {kind: "loose", rotated});
+      const planned = buildState(items, slots, changes);
+      if (destination && bulkMaximumError(actor, original, planned)) {
+        changes.set(id, {kind: "loose", rotated});
+        next = buildState(items, slots, changes);
+      } else next = planned;
+    }
+  }
   const capacityError = original.bulk ? bulkContainerError(original, next) : weightContainerError(original, next, true);
   if (capacityError) throw new Error(capacityError);
   for (const id of original.placements.keys()) {
-    if (!next.placements.has(id)) throw new Error(sbsI18n("swade-grid-inventory.UI.Movebeforechangingthisconfiguration_0a50825d5c", {p0: (original.items.get(id).name)}));
+    if (!next.placements.has(id) && changes.get(id)?.kind !== "loose") {
+      throw new Error(sbsI18n("swade-grid-inventory.UI.Movebeforechangingthisconfiguration_0a50825d5c", {p0: (original.items.get(id).name)}));
+    }
     if (original.placements.get(id).twoHands && !HANDS.every(hand => next.slots.has(hand))) {
       throw new Error(sbsI18n("swade-grid-inventory.UI.Releasethetwohandedgripbefore_b9b616ed70"));
     }
   }
   return [...changes].map(([id, placement]) => ({_id: id, ...placementUpdate(original.items.get(id), placement)}));
+}
+
+export async function saveItemConfiguration(actor, item, config, updates) {
+  const {deepClone, diffObject, equals, getProperty} = foundry.utils;
+  const saveError = () => new Error(sbsI18n("swade-grid-inventory.UI.ItemConfigurationSaveFailed"));
+  if (!updates.length) {
+    await item.setFlag(ID, "item", config);
+    if (!equals(settings(item), config)) throw saveError();
+    return;
+  }
+
+  const path = `flags.${ID}.item`;
+  const previous = deepClone(settings(item));
+  const previousPlacements = updates.map(({_id}) => restorePlacement(actor.items.get(_id)));
+  const options = {sgiBulkValidated: true};
+  try {
+    await actor.updateEmbeddedDocuments("Item", [{_id: item.id, [path]: config}, ...updates], options);
+    const allPlaced = updates.every(({_id, [placementPath]: expected, ...change}) => {
+      const document = actor.items.get(_id);
+      const saved = getProperty(document, placementPath);
+      return saved && Object.entries(expected).every(([key, value]) => equals(saved[key], value))
+        && Object.entries(change).every(([key, value]) => equals(getProperty(document, key), value));
+    });
+    if (!equals(settings(item), config) || !allPlaced) throw saveError();
+  } catch (error) {
+    const restore = diffObject(settings(item), previous, {bidirectional: true});
+    await actor.updateEmbeddedDocuments("Item", [{_id: item.id, [path]: restore}, ...previousPlacements], options);
+    throw error;
+  }
 }

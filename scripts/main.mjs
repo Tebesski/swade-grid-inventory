@@ -4,7 +4,7 @@ import {button, closeInventory, refreshCoatingIcons, renderContainerInventory, r
 import {getBulkLoad, installWeight, registerWeight, renderEquippedWeight} from "./weight.mjs";
 import {ContainerSheet, closeContainerTab, refreshContainerSheets, registerContainers, renderContainerTab} from "./container-sheet.mjs";
 import {partyStorage} from "./party-storage.mjs";
-import {bulkValue} from "./bulk.mjs";
+import {bulkEnabled, bulkTotals, bulkValue, formatBulk, weightToBulk} from "./bulk.mjs";
 import {buildState, CONTAINER, inventoryParent, isGear, isNaturalWeapon, matchesFlag, registerStorageType, settings} from "./model.mjs";
 import {playSound} from "./sounds.mjs";
 import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
@@ -22,7 +22,12 @@ Hooks.once("init", () => {
   registerWeight();
   registerContainers();
   game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker,
-    containerStorage: Object.freeze({buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
+    containerStorage: Object.freeze({CONTAINER, buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
+      bulkEnabled, formatBulk, weightToBulk,
+      totalBulk: (state) => {
+        const {loaded} = bulkTotals(state);
+        return [...loaded].reduce((total, [id, bulk]) => total + (inventoryParent(state, id) ? 0 : bulk), 0);
+      },
       isGear, isNaturalWeapon, isContainer: item => item.type === CONTAINER || !!settings(item).container?.enabled})};
 });
 

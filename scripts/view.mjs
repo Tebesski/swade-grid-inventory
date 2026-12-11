@@ -582,7 +582,7 @@ export function renderContainerList(doc, storage, state, editable, showName = fa
   return surface;
 }
 
-function renderStorage(doc, app, actor, state, editable, summary) {
+function renderStorage(doc, app, actor, state, editable, summary, showMoney = true) {
   const storage = node(doc, "section", "sgi-storage");
   const toolbar = node(doc, "div", "sgi-toolbar");
   const tabs = node(doc, "nav", "sgi-storage-tabs");
@@ -706,7 +706,7 @@ function renderStorage(doc, app, actor, state, editable, summary) {
   tools.append(search);
   toolbar.append(tools);
   storage.append(toolbar);
-  const money = moneyBar(doc, actor, editable);
+  const money = showMoney && moneyBar(doc, actor, editable);
   if (state.bulk && actor.type === "character") {
     summary ??= node(doc, "section");
     let encumbrance = summary.querySelector(".encumbrance");
@@ -814,10 +814,12 @@ export function skipNativeGearRows() {
 }
 
 export function renderInventory(app, root) {
-  closeInventory(app);
   const actor = app.document;
+  // Storage hosts own their bindings through renderContainerInventory.
+  // The global character-sheet hook can run after that renderer.
   if (storageProfile(actor)?.grid) return;
   if (actor?.documentName !== "Actor" || actor.type !== "character") return;
+  closeInventory(app);
   const native = root.querySelector("[data-tab='inventory'] > section.inventory");
   if (!native) return;
   const tab = native.parentElement;
@@ -856,7 +858,7 @@ export function renderInventory(app, root) {
 
 // Reuse the complete inventory, including placement, search, storage and item
 // controls, for actors whose equipment consists of container slots.
-export function renderContainerInventory(app, target, { includes } = {}) {
+export function renderContainerInventory(app, target, { includes, showMoney = true } = {}) {
   closeInventory(app);
   target.querySelector(".sgi-layout")?.remove();
   const actor = app.document;
@@ -867,7 +869,7 @@ export function renderContainerInventory(app, target, { includes } = {}) {
   layout.dataset.tooltipClass = "sbs-standard-swade-sheet";
   const slots = node(doc, "div", "sgi-container-slots");
   for (const slot of state.slots.values()) slots.append(slotTile(doc, slot, state, editable));
-  const carried = renderStorage(doc, app, actor, state, editable);
+  const carried = renderStorage(doc, app, actor, state, editable, undefined, showMoney);
   layout.append(slots, carried.storage);
   target.append(layout);
   carried.restoreCarriedScroll();

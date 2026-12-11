@@ -13,7 +13,7 @@ import {
    settings,
    splitList,
 } from "./model.mjs"
-import { checkConfiguration, serialize, warn } from "./actions.mjs"
+import { checkConfiguration, inventory, saveItemConfiguration, serialize, warn } from "./actions.mjs"
 import { bindContainerPainter, containerPainter } from "./container-painter.mjs"
 import { bindItemShapeEditor, itemShapeEditor } from "./item-shape-editor.mjs"
 import { containerShape } from "./container-shape.mjs"
@@ -136,10 +136,12 @@ function slotRow(definition = {}) {
       icon = sbsI18n("swade-grid-inventory.UI.diamond_81c9d6128b"),
       iconImage = "",
       iconDisplay = "default",
+      containerOnly = false,
       group = "",
    } = definition
    return `<div class="sgi-setting-row" data-slot-id="${escape(id)}"
-    data-sgi-slot-key="${escape(id || foundry.utils.randomID())}" data-sgi-group="${escape(group)}" data-sgi-icon-display="${escape(iconDisplay)}" ${layoutAttributes(definition)}>
+    data-sgi-slot-key="${escape(id || foundry.utils.randomID())}" data-sgi-group="${escape(group)}" data-sgi-icon-display="${escape(iconDisplay)}"
+    data-sgi-container-only="${Boolean(containerOnly)}" ${layoutAttributes(definition)}>
     <input type="text" class="slot-id" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.SlotID_d9042bb4b3")}" value="${escape(id)}" ${id ? "readonly" : ""}>
     <input type="text" class="slot-label" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Slotlabel_a7e09c7269")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Displayname_2b7f6a84de")}" value="${escape(label)}" required>
     <input type="text" class="slot-types" aria-label="${sbsI18nAttribute("swade-grid-inventory.UI.Acceptedtypesorflags_0762021399")}" placeholder="${sbsI18nAttribute("swade-grid-inventory.UI.Anyitem_71723b9111")}" value="${escape(types.join(", "))}">
@@ -152,8 +154,8 @@ function slotRow(definition = {}) {
   </div>`
 }
 
-function slotsEditor(definitions, title, help) {
-   return `<fieldset class="sgi-slot-settings">
+function slotsEditor(definitions, title, { help, attachments = false } = {}) {
+   return `<fieldset class="sgi-slot-settings" ${attachments ? "data-sgi-attachments" : ""}>
     <legend>${title}</legend>${help ? `<p class="hint">${help}</p>` : ""}
     <div class="sgi-setting-row sgi-row-labels"><span>${sbsI18n("swade-grid-inventory.UI.SlotID_d9042bb4b3")}</span><span>${sbsI18n("swade-grid-inventory.UI.Label_0e66373f45")}</span><span>${sbsI18n("swade-grid-inventory.UI.Acceptedtypesorflags_0762021399")}</span><span>${sbsI18n("swade-grid-inventory.UI.Icon_a35abcd6da")}</span></div>
     <div class="sgi-setting-rows">${definitions.map(slotRow).join("")}</div>
@@ -178,7 +180,7 @@ function bindRows(editor, row, redraw = () => {}) {
       }
       const icon = event.target.closest(".sgi-slot-icon-picker")
       const options = event.target.closest(".sgi-slot-options")
-      if (options) void editSlotOptions(options.closest(".sgi-setting-row"))
+      if (options) void editSlotOptions(options.closest(".sgi-setting-row"), editor.hasAttribute("data-sgi-attachments"))
       if (icon) {
          const field = icon
             .closest(".sgi-setting-row")
@@ -202,7 +204,7 @@ function bindRows(editor, row, redraw = () => {}) {
    })
 }
 
-function editSlotOptions(row) {
+function editSlotOptions(row, attachments) {
    const prefix = "swade-grid-inventory.UI."
    const choices = [
       ["default", "SlotIconDefault"],
@@ -215,9 +217,15 @@ function editSlotOptions(row) {
       <select name="iconDisplay">
          ${choices.map(([value, key]) => `<option value="${value}" ${value === current ? "selected" : ""}>${sbsI18n(prefix + key)}</option>`).join("")}
       </select>
-   </label>`, {
+   </label>${attachments ? `<label class="sgi-check">
+      <input type="checkbox" name="containerOnly" ${row.dataset.sgiContainerOnly === "true" ? "checked" : ""}>
+      ${sbsI18n(prefix + "SlotContainerOnly")}
+   </label>` : ""}`, {
       width: 350,
-      save: values => { row.dataset.sgiIconDisplay = values.get("iconDisplay") },
+      save: values => {
+         row.dataset.sgiIconDisplay = values.get("iconDisplay")
+         if (attachments) row.dataset.sgiContainerOnly = String(values.has("containerOnly"))
+      },
    })
 }
 
@@ -251,6 +259,7 @@ function collectSlots(editor, existing = [], saveLayout = false) {
       return {
          ...base,
          ...(saveLayout ? readLayout(row) : {}),
+         ...(editor.hasAttribute("data-sgi-attachments") ? {containerOnly: row.dataset.sgiContainerOnly === "true"} : {}),
          id,
          label,
          types,
@@ -350,7 +359,7 @@ function paperDollEditor(actor, position) {
     <div class="sgi-designer-group-list"></div>
     <button type="button" class="sgi-add-group"><i class="fa-solid fa-plus"></i> ${sbsI18n("swade-grid-inventory.UI.Addslotgroup_d4be31fe43")}</button>
   </fieldset>
-  ${slotsEditor(slots, sbsI18n("swade-grid-inventory.UI.Equipmentslots_6e79bc0fa3"), sbsI18n("swade-grid-inventory.UI.Separatetypesandflagswithcommas_fcafb11a52"))}
+  ${slotsEditor(slots, sbsI18n("swade-grid-inventory.UI.Equipmentslots_6e79bc0fa3"), {help: sbsI18n("swade-grid-inventory.UI.Separatetypesandflagswithcommas_fcafb11a52")})}
   <button type="button" class="sgi-reset-slots">${sbsI18n("swade-grid-inventory.UI.Restoredefaultslots_f5fe140492")}</button></div>`
    let saving = false
    const dialog = new DialogV2({
@@ -677,7 +686,7 @@ export function editItem(item) {
       ${bulk ? `<p class="hint">${sbsI18n("swade-grid-inventory.Bulk.CapacityHint")}</p>` : portable ? `<p class="hint">${sbsI18n("swade-grid-inventory.UI.Theweightlimitappliesbeforethis_584676bd5d")}</p>` : ""}
     </div>
   </fieldset>
-  ${slotsEditor(data.slots ?? [], sbsI18n("swade-grid-inventory.UI.Attachmentslots_241e177737"))}
+  ${slotsEditor(data.slots ?? [], sbsI18n("swade-grid-inventory.UI.Attachmentslots_241e177737"), {attachments: true})}
   <fieldset><legend>${sbsI18n("swade-grid-inventory.UI.Itemsounds_50caa6c31a")}</legend>
     <div class="sgi-fields-3">${soundInputs(data.sounds, events)}</div>
   </fieldset>`
@@ -797,7 +806,7 @@ export function editItem(item) {
             },
          }
          const actor = item.parent
-         if (!hasInventory(actor) && actor?.type !== "npc") return item.setFlag(ID, "item", config)
+         if (!hasInventory(actor) && actor?.type !== "npc") return saveItemConfiguration(actor, item, config, [])
          return serialize(actor, async () => {
             const current = actor.items.get(item.id)
             if (!current)
@@ -812,18 +821,19 @@ export function editItem(item) {
                type: current.type,
                system: current.system,
                isPhysicalItem: current.isPhysicalItem,
+               flagSource: current,
                flags: {
                   ...current.flags,
                   [ID]: { ...current.flags[ID], item: config },
                },
             }
-            const updates = checkConfiguration(actor, baseSlots(actor), edited)
-            if (updates.length) {
-               await actor.updateEmbeddedDocuments("Item", [
-                  { _id: current.id, [`flags.${ID}.item`]: config },
-                  ...updates,
-               ])
-            } else await current.setFlag(ID, "item", config)
+            const original = inventory(actor)
+            const updates = checkConfiguration(actor, baseSlots(actor), edited, {relocateAttachments: true})
+            const moved = updates.filter(({_id}) =>
+               original.attachmentSlots.get(original.placements.get(_id)?.slot)?.parent.id === current.id)
+               .map(({_id}) => original.items.get(_id).name)
+            await saveItemConfiguration(actor, current, config, updates)
+            if (moved.length) ui.notifications.info(sbsI18n("swade-grid-inventory.UI.AttachmentsRelocated", {items: moved.join(", ")}))
          })
       },
    })

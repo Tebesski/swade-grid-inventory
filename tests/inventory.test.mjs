@@ -8,7 +8,7 @@ import {
 import {packGrids} from "../scripts/board.mjs";
 import {cellKey, containerShape, displayedShape, serializeCells, shapeCells, traceCells} from "../scripts/container-shape.mjs";
 import {firstSlotPosition, placeLayoutEntry, slotCells} from "../scripts/slot-layout.mjs";
-import {canSplit, checkQuantityUpdate, duplicateItem, equip, grip, move, rotate, rotation, trySwap} from "../scripts/actions.mjs";
+import {canSplit, checkConfiguration, checkQuantityUpdate, duplicateItem, equip, grip, move, rotate, rotation, trySwap} from "../scripts/actions.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "../scripts/transfers.mjs";
 import {soundPath} from "../scripts/sounds.mjs";
 
@@ -23,6 +23,29 @@ function bag(config = {}) {
   return item("bag", "gear", {config: {container: {enabled: true, width: 3, height: 2, ...config}},
     placement: slot("backpack")});
 }
+
+test("attachment settings stow an incompatible occupant with its contents or send it to Unplaced", () => {
+  const parent = bag({width: 1, height: 1});
+  const host = parent.flags[ID].item;
+  host.slots = [{id: "holster", types: [], containerOnly: true}];
+  const holster = item("holster", CONTAINER, {placement: slot("bag:holster")});
+  const cargo = item("cargo", "gear", {placement: cell("holster")});
+  const actor = {type: "character", items: {contents: [parent, holster, cargo]}};
+  const edited = structuredClone(parent);
+  edited.flags[ID].item.slots[0].types = ["weapon"];
+  edited.flags[ID].item.slots[0].containerOnly = false;
+  const change = () => checkConfiguration(actor, DEFAULT_SLOTS, edited, {relocateAttachments: true});
+  const path = `flags.${ID}.placement`;
+  assert.deepEqual(checkConfiguration(actor, DEFAULT_SLOTS, parent, {relocateAttachments: true}), []);
+  const [update] = change();
+  assert.equal(update._id, "holster");
+  assert.equal(update[path].container, "bag");
+  const relocated = buildState([edited, holster, cargo], DEFAULT_SLOTS, new Map([["holster", update[path]]]));
+  assert.equal(relocated.gridItems.get("holster")[0].item, cargo);
+
+  actor.items.contents.push(item("blocker", "gear", {placement: cell("bag")}));
+  assert.equal(change()[0][path].kind, "loose");
+});
 
 test("painted item footprints allow another item in the hole and rotate square shapes", () => {
   const pack = bag({width: 2, height: 2, pattern: ["##", ".#"]});

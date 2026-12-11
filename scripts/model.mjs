@@ -127,7 +127,7 @@ export function fitsSlot(item, slot) {
     if (slot.containerOnly && item.type !== CONTAINER && !settings(item).container?.enabled) return false;
   const preferred = splitList(settings(item).slot);
   return slotMatch(item, slot) > 0
-    && (!preferred.length || preferred.some(id => id === slot.id || id === slot.key) || HANDS.includes(slot.id))
+    && (slot.storageContainer || !preferred.length || preferred.some(id => id === slot.id || id === slot.key) || HANDS.includes(slot.id))
     && (!ARMOR.includes(slot.id) || item.type !== "armor" || !!item.system?.locations?.[slot.id]);
 }
 
