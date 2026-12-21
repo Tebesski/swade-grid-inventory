@@ -1,8 +1,8 @@
 import {t as sbsI18n, a as sbsI18nAttribute} from "./i18n.mjs";
 import {
   CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
-  findSpace, fitListContents, fitsSlot, gridError, isGear, planMove,
-  containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, plannedInventory, readPlacement,
+  findSpace, fitListContents, fitLootGrid, fitsSlot, gridError, isGear, planMove,
+  containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, lootStorage, plannedInventory, readPlacement,
   replacementFits, replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
 } from "./model.mjs";
 import {playSound} from "./sounds.mjs";
@@ -44,7 +44,32 @@ function serializeInventories(actor, origin, action) {
 
 export function inventory(actor) {
   const slots = baseSlots(actor);
-  return cachedInventory(actor, slots, () => buildState(actor.items.contents, slots));
+  return cachedInventory(actor, slots, () => buildState(actor.items.contents, slots, new Map(), false, lootStorage(actor)));
+}
+
+export function saveLootConfiguration(actor, loot, prototypeToken) {
+  return serialize(actor, async () => {
+    const path = `flags.${ID}.loot`;
+    const changes = !foundry.utils.equals(actor.flags?.[ID]?.loot?.grid, loot.grid)
+      ? fitLootGrid(actor.items.contents, inventory(actor), lootStorage(actor, loot.grid)) : new Map();
+    const originals = [...changes.keys()].map(id => restorePlacement(actor.items.get(id)));
+    const updates = [...changes].map(([id, placement]) => ({_id: id, ...placementUpdate(actor.items.get(id), placement)}));
+    await savePlacements(actor, updates);
+    try {
+      await actor.update({[path]: loot, ...(prototypeToken && {prototypeToken})});
+      if (!foundry.utils.equals(actor.flags?.[ID]?.loot, loot)) throw new Error(sbsI18n("swade-grid-inventory.Loot.SaveFailed"));
+    } catch (error) {
+      if (originals.length) await actor.updateEmbeddedDocuments("Item", originals, {sgiBulkValidated: true});
+      throw error;
+    }
+  });
+}
+
+export function placeNewLootItem(item, _data, options) {
+  const actor = item.actor;
+  if (options.sgiTransfer || item.flags?.[ID]?.placement || !isGear(item) || !lootStorage(actor)?.list) return;
+  const placement = findSpace(inventory(actor), item);
+  if (placement) item.updateSource(placementUpdate(item, placement));
 }
 
 export function checkQuantityUpdate(item, changes) {
@@ -55,7 +80,7 @@ export function checkQuantityUpdate(item, changes) {
   const state = inventory(actor);
   if (bulkEnabled()) {
     const edited = item.clone(changes, {keepId: true});
-    const next = buildState(actor.items.contents.map(entry => entry.id === item.id ? edited : entry), baseSlots(actor));
+    const next = buildState(actor.items.contents.map(entry => entry.id === item.id ? edited : entry), baseSlots(actor), new Map(), false, state.rootStorage);
     const error = bulkContainerError(state, next) || bulkMaximumError(actor, state, next);
     if (error) { warn(error); return false; }
   }
@@ -395,7 +420,7 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity, gmOve
     const imported = local ? null : copyItems(item, partial ? quantity : undefined);
     const candidate = imported?.candidates[0] ?? item;
     const items = local ? actor.items.contents : [...actor.items.contents, ...imported.candidates];
-    const state = local ? inventory(actor) : buildState(items, slots);
+    const state = local ? inventory(actor) : buildState(items, slots, new Map(), false, lootStorage(actor));
     const requested = typeof destination === "function" ? destination(state, candidate) : destination;
     let changes, final;
     if (local && canRepositionInGrid(state, item, requested)) {
@@ -645,7 +670,7 @@ export async function splitStack(actor, source) {
     const copy = candidateData(original, data._id, data.system);
     if (origin?.kind === "grid") {
       const items = actor.items.contents.map(other => other.id === original.id ? remaining : other);
-      const reduced = buildState(items, baseSlots(actor));
+      const reduced = buildState(items, baseSlots(actor), new Map(), false, state.rootStorage);
       target = findSpace(reduced, copy, rotated, origin.container) ?? target;
     }
     foundry.utils.setProperty(data, placementPath, placementUpdate(copy, target)[placementPath]);
@@ -694,7 +719,7 @@ export function checkConfiguration(actor, slots, edited, {relocateAttachments = 
   const items = actor.items.contents.map(item => item.id === edited?.id ? edited : item);
   const changes = original.grids.get(edited?.id)?.list && settings(edited).container?.layout !== "list"
     ? fitListContents(items, slots, original, edited.id) : new Map();
-  let next = buildState(items, slots, changes);
+  let next = buildState(items, slots, changes, false, original.rootStorage);
   if (relocateAttachments && edited) {
     for (const [id, placement] of original.placements) {
       if (placement.kind !== "slot" || next.placements.has(id)
@@ -705,10 +730,10 @@ export function checkConfiguration(actor, slots, edited, {relocateAttachments = 
       const rotated = rotation(original, child);
       const destination = findSpace(next, child, rotated, edited.id) ?? findSpace(next, child, rotated);
       changes.set(id, destination ?? {kind: "loose", rotated});
-      const planned = buildState(items, slots, changes);
+      const planned = buildState(items, slots, changes, false, original.rootStorage);
       if (destination && bulkMaximumError(actor, original, planned)) {
         changes.set(id, {kind: "loose", rotated});
-        next = buildState(items, slots, changes);
+        next = buildState(items, slots, changes, false, original.rootStorage);
       } else next = planned;
     }
   }

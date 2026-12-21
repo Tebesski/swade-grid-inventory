@@ -1,7 +1,8 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {bulkLimits, bulkTotals, formatBulk, wholeBulk} from "./bulk.mjs";
-import {CONTAINER, ID, MONEY, baseSlots, buildState, containerQuantities, contentsWeight, dimensions, inventorySearchTerms, inventorySearchText, loadedWeight, paperDollConfiguration, settings, slotOccupant, storageProfile} from "./model.mjs";
+import {CONTAINER, ID, MONEY, baseSlots, buildState, canLayerArmor, containerQuantities, contentsWeight, dimensions, inventorySearchTerms, inventorySearchText, loadedWeight, paperDollConfiguration, settings, slotItems, storageProfile} from "./model.mjs";
+import {layeredArmorStrength} from "./armor.mjs";
 import {inventory, rotation, warn} from "./actions.mjs";
 import {createItem, editPaperDoll, isPaperDollOpen, paperDoll, paintDoll} from "./config.mjs";
 import {bindInventory} from "./interactions.mjs";
@@ -137,7 +138,7 @@ function tooltipEffects(doc, item, refresh) {
   return list.childElementCount ? list.outerHTML : "";
 }
 
-function itemTooltip(item, doc, rotated, containerName, weight, refresh = false) {
+function itemTooltip(item, doc, rotated, containerName, weight, state) {
   const type = game.i18n.localize(CONFIG.Item.typeLabels[item.type] ?? (item.type === MONEY ? sbsI18n("swade-grid-inventory.UI.Money_5ccc2e8715") : item.type));
   const system = item.system ?? {};
   const [width, height] = dimensions(item, rotated);
@@ -148,7 +149,7 @@ function itemTooltip(item, doc, rotated, containerName, weight, refresh = false)
   }
   if (item.type === "shield") stats.push([sbsI18n("swade-grid-inventory.UI.Parry_e5567f841f"), system.parry]);
   if (item.type === MONEY) stats.push([sbsI18n("swade-grid-inventory.UI.Valueperunit_aaa4a9bf00"), system.price]);
-  if (system.minStr) stats.push([sbsI18n("swade-grid-inventory.UI.MinStrength_2bd199a333"), system.minStr]);
+  if (system.minStr) stats.push([sbsI18n("swade-grid-inventory.UI.MinStrength_2bd199a333"), layeredArmorStrength(state, item)]);
   stats.push([sbsI18n("swade-grid-inventory.UI.Charges_d3f9533d4d"), tooltipCharges(item)]);
   const plain = doc.createElement("template");
   plain.innerHTML = system.notes || system.description || "";
@@ -164,7 +165,7 @@ function itemTooltip(item, doc, rotated, containerName, weight, refresh = false)
     ${ammoLabel ? `<span class="sgi-tooltip-ammunition">${escape(ammoLabel)}</span>` : ""}</div>
     <dl>${stats.filter(([, value]) => value != null && value !== "").map(([label, value]) =>
       `<div><dt>${label}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>
-    ${tooltipEffects(doc, item, refresh)}
+    ${tooltipEffects(doc, item, true)}
     ${notes ? `<p>${escape(notes.length > 230 ? notes.slice(0, 229) + "…" : notes)}</p>` : ""}
     ${containerName ? `<p class="sgi-tooltip-container">${sbsI18n("swade-grid-inventory.UI.Container_6385ff4a0a", {p0: (escape(containerName))})}</p>` : ""}</div>`;
 }
@@ -227,7 +228,7 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   control.addEventListener("pointerenter", () => {
     const current = item.actor?.items.get(item.id) ?? item;
     const live = current !== item && current.actor ? inventory(current.actor) : state;
-    const html = itemTooltip(current, doc, turned, containerName, loadLabel(live, current), true);
+    const html = itemTooltip(current, doc, turned, containerName, loadLabel(live, current), live);
     if (html === control.dataset.tooltipHtml) return;
     control.dataset.tooltipHtml = html;
     if (game.tooltip.element === control) game.tooltip.activate(control);
@@ -277,9 +278,13 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
 function slotTile(doc, slot, state, editable) {
   const target = node(doc, "div", "sgi-slot");
   target.dataset.sgiSlot = slot.id;
-  const lock = state.locks.get(slot.id);
-  const item = slotOccupant(state, slot.id);
-  const surface = item ? tile(doc, item, state, editable, "slot") : button(doc, slot.label, null, null, true);
+  const cover = state.locks.get(slot.id);
+  const lock = canLayerArmor(slot, cover, cover) ? null : cover;
+  const items = slotItems(state, slot.id);
+  const [item] = items;
+  const surface = items.length > 1 ? node(doc, "div", "sgi-slot-layers")
+    : item ? tile(doc, item, state, editable, "slot") : button(doc, slot.label, null, null, true);
+  if (items.length > 1) surface.append(...items.map(layer => tile(doc, layer, state, editable, "slot")));
   const face = node(doc, "div", "sgi-slot-face");
   surface.classList.add("sgi-slot-surface");
   const replacement = !lock && slot.iconImage && slot.iconDisplay === "replace";
@@ -763,11 +768,7 @@ function observeBoard(layout, state, app, onArrange) {
   if (!viewport) return null;
   const board = viewport.firstElementChild;
   const regions = [...board.children];
-  if (regions.length === 1) {
-    const {width, height} = displayedShape(state.grids.get(regions[0].dataset.sgiGrid));
-    regions[0].style.gridArea = `1 / 1 / span ${height} / span ${width}`;
-    return null;
-  }
+  if (regions.length === 1) return null;
   const grids = regions.map(region => displayedShape(state.grids.get(region.dataset.sgiGrid)));
   let lastColumns;
   const arrange = columns => {

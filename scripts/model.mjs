@@ -8,6 +8,8 @@ export const ID = "swade-grid-inventory";
 export const PAPER_DOLL_DEFAULT = "defaultPaperDoll";
 export const MONEY = "swade-better-money.money";
 export const CONTAINER = `${ID}.container`;
+export const LOOT = `${ID}.loot`;
+export const LOOT_ROOT = "loot-inventory";
 const storageTypes = new Set();
 const storageRules = new Map();
 const plannedInventories = new WeakMap();
@@ -62,7 +64,7 @@ export function isGear(item) {
 }
 
 export function hasInventory(actor) {
-  return actor?.type === "character" || isPartyStorage(actor);
+  return actor?.type === "character" || actor?.type === LOOT || isPartyStorage(actor);
 }
 
 export function isPartyStorage(actor) {
@@ -160,7 +162,7 @@ export function equipmentPlacement(item, slot, rotated, origin) {
 
 export function bestSlotPlacement(state, item, slots, rotated) {
   const preferred = splitList(settings(item).slot);
-  const candidates = [...state.slots.values()].filter(slot => !state.locks.has(slot.id) && fitsSlot(item, slot));
+  const candidates = [...state.slots.values()].filter(slot => !slotBlocker(state, slot, item) && fitsSlot(item, slot));
   const rank = slot => preferred.some(id => id === slot.id || id === slot.key) ? 4 : slotMatch(item, slot);
   const standard = slot => (item.type === "armor" && slot.id === "torso") || (item.type === "shield" && slot.id === "off-hand");
   const unrestricted = slot => !slot.types?.length || slot.types.includes("*");
@@ -186,6 +188,35 @@ function coveredSlots(item, placement, slots) {
   }
   if (item.type !== "armor") return [];
   return ARMOR.filter(part => part !== placement.slot && slots.has(part) && item.system?.locations?.[part]);
+}
+
+function wornArmor(item, slot) {
+  return item?.type === "armor" && !slot.parent && !slot.storageContainer && !HANDS.includes(slot.id);
+}
+
+export function canLayerArmor(slot, item, other) {
+  return !!slot && wornArmor(item, slot) && wornArmor(other, slot);
+}
+
+export function slotItems(state, id) {
+  if (state.armorLayers.has(id)) return state.armorLayers.get(id);
+  const item = slotOccupant(state, id);
+  return item ? [item] : [];
+}
+
+export function isActiveSlotItem(state, slotId, itemId) {
+  return state.occupants.get(slotId)?.id === itemId || state.armorLayers.get(slotId)?.some(item => item.id === itemId) === true;
+}
+
+function slotBlocker(state, slot, item) {
+  const lock = state.locks.get(slot.id);
+  return lock && lock.id !== item.id && !canLayerArmor(slot, item, lock) ? lock : undefined;
+}
+
+function armorOverlap(state, item, slot) {
+  if (!wornArmor(item, slot) || item.system?.isNaturalArmor) return undefined;
+  return ARMOR.find(part => item.system?.locations?.[part]
+    && (state.armorCoverage.get(part) ?? []).filter(layer => layer.id !== item.id && !layer.system?.isNaturalArmor).length >= 2);
 }
 
 export function weightOf(item) {
@@ -273,6 +304,7 @@ export function storageProfile(actor) {
 }
 
 export function baseSlots(actor) {
+  if (actor?.type === LOOT) return NO_SLOTS;
   const profile = storageProfile(actor);
   if (profile?.grid) {
     return profile.containerSlots
@@ -319,14 +351,29 @@ export function readPlacement(item, slots) {
   return legacyPlacement(item, slots);
 }
 
-export function buildState(items, slotDefinitions, overrides = new Map(), capacityOnly = false) {
+export function lootStorage(actor, config = actor?.flags?.[ID]?.loot?.grid) {
+  if (actor?.type !== LOOT) return undefined;
+  return {
+    item: {id: LOOT_ROOT, name: actor.name}, ...containerShape(config ?? {}),
+    list: !config?.enabled, factor: 1, limit: 0, quantityLimit: 0, quantityRules: [],
+    color: "#58a79c", types: [], flags: []
+  };
+}
+
+export function buildState(items, slotDefinitions, overrides = new Map(), capacityOnly = false, rootStorage) {
   const slots = new Map(slotDefinitions.map(slot => [slot.id, slot]));
   const state = {
     slots, items: new Map(items.filter(isGear).map(item => [item.id, item])), placements: new Map(),
     occupants: new Map(), locks: new Map(), grids: new Map(), rootGrids: new Map(), gridItems: new Map(), stored: new Map(),
+    armorLayers: new Map(), armorCoverage: new Map(), rootStorage,
     attachmentSlots: new Map(), attachedItems: new Map(), inactiveOccupants: new Map(), naturalWeapons: new Map(),
     hasWeightLimits: false, hasRejectedPlacements: false, bulk: bulkEnabled(), building: true, capacityOnly
   };
+  if (rootStorage) {
+    const root = {...rootStorage};
+    state.grids.set(root.item.id, root);
+    state.rootGrids.set(root.item.id, root);
+  }
   const explicit = [], inferred = [];
   const combat = globalThis.game?.modules?.get("swade-better-combat")?.api;
   for (const item of state.items.values()) {
@@ -370,13 +417,24 @@ export function buildState(items, slotDefinitions, overrides = new Map(), capaci
     for (const {item, placement, attachments} of waiting) {
       const slot = slots.get(placement.slot);
       if (!slot || state.placements.has(item.id) || !fitsSlot(item, slot)) continue;
-      if (state.occupants.has(slot.id) || state.locks.has(slot.id)) continue;
+      const occupant = state.occupants.get(slot.id);
+      if (slotBlocker(state, slot, item) || armorOverlap(state, item, slot)) continue;
+      if (occupant && (!canLayerArmor(slot, item, occupant) || state.armorLayers.has(slot.id))) continue;
       const covered = coveredSlots(item, placement, slots);
-      if (covered.some(id => state.occupants.has(id) || state.locks.has(id))) continue;
+      if (covered.some(id => slotBlocker(state, slots.get(id), item)
+        || (state.occupants.has(id) && !canLayerArmor(slots.get(id), item, state.occupants.get(id))))) continue;
       state.placements.set(item.id, placement);
       rememberAttachment(item, slot);
-      state.occupants.set(slot.id, item);
-      for (const id of covered) state.locks.set(id, item);
+      if (occupant) state.armorLayers.set(slot.id, [occupant, item]);
+      else state.occupants.set(slot.id, item);
+      for (const id of covered) if (!state.locks.has(id)) state.locks.set(id, item);
+      if (wornArmor(item, slot)) {
+        for (const part of ARMOR) {
+          if (!item.system?.locations?.[part]) continue;
+          if (!state.armorCoverage.has(part)) state.armorCoverage.set(part, []);
+          state.armorCoverage.get(part).push(item);
+        }
+      }
       if (state.grids.has(item.id)) state.rootGrids.set(item.id, state.grids.get(item.id));
       for (const attachment of attachments) slots.set(attachment.id, attachment);
       equipped++;
@@ -401,7 +459,7 @@ export function buildState(items, slotDefinitions, overrides = new Map(), capaci
   if (state.bulk) state.equipStatuses = new Map([...state.items.values()].map(item => {
     const placement = state.placements.get(item.id) ?? overrides.get(item.id);
     const status = overrides.has(item.id) && placement
-      ? equipStatus(item, {...placement, inactive: placement.kind === "slot" && state.occupants.get(placement.slot)?.id !== item.id})
+      ? equipStatus(item, {...placement, inactive: placement.kind === "slot" && !isActiveSlotItem(state, placement.slot, item.id)})
       : item.system?.equipStatus;
     return [item.id, status];
   }));
@@ -473,7 +531,7 @@ export function storageError(state, item, container) {
       if (!overrides.has(entry.id)) overrides.set(entry.id, state.stored.has(entry.id) ? {kind: "stored"} : null);
     }
     overrides.set(item.id, {kind: "grid", container});
-    const next = buildState(items, [...state.slots.values()].filter(slot => !slot.parent), overrides, true);
+    const next = buildState(items, [...state.slots.values()].filter(slot => !slot.parent), overrides, true, state.rootStorage);
     next.equipStatuses = new Map(state.equipStatuses);
     next.equipStatuses.set(item.id, EQUIP.carried);
     const error = bulkContainerError(state, next);
@@ -715,6 +773,36 @@ export function fitListContents(items, slots, original, container) {
   }
 }
 
+export function fitLootGrid(items, previous, root) {
+  const changes = new Map();
+  // A rejected position is already Unplaced. Clear its saved coordinates so a
+  // larger grid, or switching to a list, cannot silently make it lootable.
+  for (const item of previous.items.values()) {
+    const saved = readPlacement(item, previous.slots);
+    if (saved?.container === LOOT_ROOT && previous.placements.get(item.id)?.container !== LOOT_ROOT) {
+      changes.set(item.id, {kind: "loose", rotated: turnItem(saved.rotated)});
+    }
+  }
+  if (root.list) return changes;
+
+  const next = buildState(items, [], changes, false, root);
+  const existing = previous.gridItems.get(LOOT_ROOT).filter(({item}) => !next.placements.has(item.id));
+  const fromList = previous.rootStorage.list;
+  if (fromList) existing.sort((a, b) => footprintArea(b.item) - footprintArea(a.item));
+  for (const {item, placement} of existing) {
+    const rotated = turnItem(placement.rotated);
+    const target = fromList ? findSpace(next, item, rotated, LOOT_ROOT) : null;
+    changes.set(item.id, target ?? {kind: "loose", rotated});
+    if (target) placeGridEntry(next, item, target);
+  }
+  return changes;
+
+  function footprintArea(item) {
+    const [width, height] = dimensions(item);
+    return width * height;
+  }
+}
+
 export function usesExactGridDrop(state, item) {
   const origin = state.placements.get(item.id);
   return origin?.kind === "slot" || (origin?.kind === "grid" && !state.grids.get(origin.container)?.list);
@@ -730,6 +818,7 @@ export function gridDrop(state, item, target) {
 export function swapPlacements(state, slots, item, other, rotated) {
   const origin = state.placements.get(item.id);
   const destination = state.placements.get(other.id);
+  if (destination?.kind === "slot" && canLayerArmor(state.slots.get(destination.slot), item, other)) return null;
   if (![origin, destination].every(placement => placement?.kind === "grid" || placement?.kind === "slot")) return null;
   const targets = replacementPlacements(item, origin, destination, rotated)
     .filter(placement => replacementFits(state, item, other, placement));
@@ -809,11 +898,11 @@ export function repositionGridPair(state, first, second, rotated) {
 
 // Evaluate both replacements together, with both original footprints vacated.
 export function validateExchange(before, slots, items, changes) {
-  const next = buildState(items, slots, changes);
+  const next = buildState(items, slots, changes, false, before.rootStorage);
   for (const [id, placement] of changes) {
     if (next.placements.get(id) !== placement) return null;
     if (placement.kind === "slot" && before.slots.has(placement.slot)
-      && next.occupants.get(placement.slot)?.id !== id) return null;
+      && !isActiveSlotItem(next, placement.slot, id)) return null;
   }
   for (const [id] of before.placements) {
     if (next.items.has(id) && !next.placements.has(id)) return null;
@@ -829,7 +918,7 @@ export function validateExchange(before, slots, items, changes) {
 }
 
 export function canEquipInSlot(state, items, slots, item, slot, target) {
-  if (!fitsSlot(item, slot) || state.locks.has(slot.id)) return false;
+  if (!fitsSlot(item, slot) || slotBlocker(state, slot, item)) return false;
   // Standalone slots do not affect other equipment unless an item grants slots
   // or covers additional body parts. Simulate the full move in those cases.
   const origin = state.placements.get(item.id);
@@ -837,7 +926,8 @@ export function canEquipInSlot(state, items, slots, item, slot, target) {
   if (!state.hasRejectedPlacements && !slot.parent
     && origin?.kind !== "slot" && !settings(item).slots?.length
     && !target.twoHands && !coveredSlots(item, target, state.slots).length) {
-    if (!occupant) return true;
+    if (!occupant && !wornArmor(item, slot)) return true;
+    if (wornArmor(item, slot)) return testMove();
     const held = state.placements.get(occupant.id);
     if (!state.grids.has(occupant.id) && !state.grids.has(item.id) && !settings(occupant).slots?.length
       && !held.twoHands && !coveredSlots(occupant, held, state.slots).length) {
@@ -851,11 +941,15 @@ export function canEquipInSlot(state, items, slots, item, slot, target) {
       }
     }
   }
-  try {
-    planMove(items, slots, item, target, state);
-    return true;
-  } catch {
-    return false;
+  return testMove();
+
+  function testMove() {
+    try {
+      planMove(items, slots, item, target, state);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -875,31 +969,42 @@ export function planMove(items, slots, item, target, original = buildState(items
     const slot = active ?? original.attachmentSlots.get(target.slot);
     if (!slot || !fitsSlot(item, slot)) throw new Error(sbsI18n("swade-grid-inventory.UI.Thisitemdoesnotfit_bac1923c38", {p0: (slot?.label ?? "that slot")}));
     if (slot.parent && contains(original, item, slot.parent.id)) throw new Error(sbsI18n("swade-grid-inventory.UI.Anitemcannotoccupyitsown_5c076d1f65"));
-    const lock = original.locks.get(slot.id);
-    if (lock && lock.id !== item.id) throw new Error(sbsI18n("swade-grid-inventory.UI.isblockedby_5db6ac021a", {p0: (slot.label), p1: (lock.name)}));
+    const lock = slotBlocker(original, slot, item);
+    if (lock) throw new Error(sbsI18n("swade-grid-inventory.UI.isblockedby_5db6ac021a", {p0: (slot.label), p1: (lock.name)}));
     const other = slotOccupant(original, slot.id);
-    if (other && other.id !== item.id) {
+    const layering = canLayerArmor(slot, item, other);
+    const overlap = active && armorOverlap(original, item, slot);
+    if (overlap || (layering && slotItems(original, slot.id).filter(layer => layer.id !== item.id).length >= 2)) {
+      throw new Error(sbsI18n("swade-grid-inventory.Armor.LayerLimit", {location: original.slots.get(overlap)?.label ?? slot.label}));
+    }
+    const replaced = other && other.id !== item.id && !layering;
+    if (replaced) {
       const origin = original.placements.get(item.id);
       const listOrigin = original.stored.has(item.id) ? "stored" : !origin || origin.kind === "loose" ? "loose" : null;
       changes.set(other.id, active && listOrigin
         ? {kind: listOrigin, rotated: turnItem(original.placements.get(other.id)?.rotated)}
         : {kind: "loose"});
+      for (const layer of original.armorLayers.get(slot.id) ?? []) {
+        if (layer.id !== other.id) changes.set(layer.id, {kind: "loose"});
+      }
     }
     if (target.twoHands && (!HANDS.includes(slot.id) || !HANDS.every(id => original.slots.has(id)))) {
       throw new Error(sbsI18n("swade-grid-inventory.UI.Twohandedgriprequiresbothhand_9ebbbf52a4"));
     }
     const covered = active ? coveredSlots(item, target, original.slots) : [];
     for (const id of covered) {
-      const blocking = original.locks.get(id);
-      if (blocking && blocking.id !== item.id) throw new Error(sbsI18n("swade-grid-inventory.UI.alreadycovers_42317d9b76", {p0: (blocking.name), p1: (original.slots.get(id).label)}));
-      const displaced = original.occupants.get(id);
-      if (displaced && displaced.id !== item.id) changes.set(displaced.id, {kind: "loose"});
+      const coveredSlot = original.slots.get(id);
+      const blocking = slotBlocker(original, coveredSlot, item);
+      if (blocking) throw new Error(sbsI18n("swade-grid-inventory.UI.alreadycovers_42317d9b76", {p0: (blocking.name), p1: (coveredSlot.label)}));
+      for (const displaced of slotItems(original, id)) {
+        if (displaced.id !== item.id && !canLayerArmor(coveredSlot, item, displaced)) changes.set(displaced.id, {kind: "loose"});
+      }
     }
     for (const [id, placement] of changes) {
       if (placement.kind !== "loose") continue;
       if (id === other?.id && active && (!original.placements.has(item.id) || original.placements.get(item.id)?.kind === "loose")) continue;
       const displaced = original.items.get(id);
-      const pending = buildState(withItem, slots, changes);
+      const pending = buildState(withItem, slots, changes, false, original.rootStorage);
       const rotated = turnItem(original.placements.get(id)?.rotated);
       let space;
       if (!active) {
@@ -913,7 +1018,7 @@ export function planMove(items, slots, item, target, original = buildState(items
       changes.set(id, space);
     }
   }
-  const next = buildState(withItem, slots, changes);
+  const next = buildState(withItem, slots, changes, false, original.rootStorage);
   const capacityError = original.bulk ? bulkContainerError(original, next) : weightContainerError(original, next);
   if (capacityError) throw new Error(capacityError);
   if (["grid", "slot"].includes(target.kind) && next.placements.get(item.id) !== target) {

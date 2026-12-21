@@ -1,4 +1,31 @@
 {
+   "swade-grid-inventory.Armor.LayerLimit": "You can wear up to two layers of armor over {location}.",
+   "swade-grid-inventory.Armor.LayeredStrength": "While layered: {requirement}",
+   "swade-grid-inventory.Loot.AddItem": "Add Item",
+   "swade-grid-inventory.Loot.Locked": "Locked",
+   "swade-grid-inventory.Loot.Lock": "Lock loot",
+   "swade-grid-inventory.Loot.Unlock": "Unlock loot",
+   "swade-grid-inventory.Loot.Blinking": "Blinking",
+   "swade-grid-inventory.Loot.ChangePortrait": "Change portrait",
+   "swade-grid-inventory.Loot.Settings": "Inventory settings",
+   "swade-grid-inventory.Loot.TitleSettings": "{name} · Inventory settings",
+   "swade-grid-inventory.Loot.Unplaced": "Unplaced",
+   "swade-grid-inventory.Loot.UnplacedEmpty": "No unplaced items.",
+   "swade-grid-inventory.Loot.Empty": "No loot remaining.",
+   "swade-grid-inventory.Loot.Layout": "Inventory",
+   "swade-grid-inventory.Loot.UseGrid": "Use Grid Inventory",
+   "swade-grid-inventory.Loot.Token": "Token appearance",
+   "swade-grid-inventory.Loot.DisplayName": "Display name",
+   "swade-grid-inventory.Loot.Scale": "Scale",
+   "swade-grid-inventory.Loot.Opacity": "Opacity",
+   "swade-grid-inventory.Loot.Sounds": "Loot sounds",
+   "swade-grid-inventory.Loot.OpenSound": "Open loot",
+   "swade-grid-inventory.Loot.CloseSound": "Close loot",
+   "swade-grid-inventory.Loot.SearchSound": "Looting loop",
+   "swade-grid-inventory.Loot.OpenSheet": "Open Loot actor sheet",
+   "swade-grid-inventory.Loot.Save": "Save",
+   "swade-grid-inventory.Loot.SaveFailed": "The Loot inventory settings could not be saved.",
+   "swade-grid-inventory.Loot.InvalidToken": "Enter a valid scale and opacity.",
    "swade-grid-inventory.FootprintEditor.Help": "Drag a corner to resize. Left-drag to paint cells or right-drag to erase them.",
    "swade-grid-inventory.Bulk.Enable": "Use Bulk carrying capacity",
    "swade-grid-inventory.Bulk.EnableHint": "Use Bulk for character encumbrance and container capacities. Existing weights supply automatic defaults. Unplaced items do not count. GMs can exceed character maximum capacity.",
@@ -24,6 +51,11 @@
    "swade-grid-inventory.Bulk.ThresholdOverride": "Encumbrance threshold override",
    "swade-grid-inventory.Bulk.MaximumOverride": "Maximum capacity override",
    "TYPES": {
+      "Actor": {
+         "swade-grid-inventory": {
+            "loot": "Loot"
+         }
+      },
       "Item": {
          "swade-grid-inventory": {
             "container": "Container"

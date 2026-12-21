@@ -1,5 +1,5 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {CONTAINER, ID, baseSlots, buildState, contentsWeight, hasInventory, isPartyStorage, loadedWeight, settings} from "./model.mjs";
+import {CONTAINER, ID, baseSlots, buildState, contentsWeight, hasInventory, isActiveSlotItem, isPartyStorage, loadedWeight, settings} from "./model.mjs";
 import {checkConfiguration, inventory, serialize, warn} from "./actions.mjs";
 import {CELL} from "./board.mjs";
 import {bindInventory} from "./interactions.mjs";
@@ -98,7 +98,7 @@ export function closeContainerTab(app) {
 function isEquipped(state, item) {
   if (item.actor?.type === "npc") return false;
   const placement = state.placements.get(item.id);
-  return placement?.kind === "slot" && state.occupants.get(placement.slot)?.id === item.id;
+  return placement?.kind === "slot" && isActiveSlotItem(state, placement.slot, item.id);
 }
 
 export function renderContainerTab(app, root) {

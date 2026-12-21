@@ -31,6 +31,9 @@
       }
    ],
    "documentTypes": {
+      "Actor": {
+         "loot": {}
+      },
       "Item": {
          "container": {
             "htmlFields": ["description", "notes"]

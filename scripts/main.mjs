@@ -7,7 +7,7 @@ import {partyStorage} from "./party-storage.mjs";
 import {bulkEnabled, bulkTotals, bulkValue, formatBulk, weightToBulk} from "./bulk.mjs";
 import {buildState, CONTAINER, inventoryParent, isGear, isNaturalWeapon, matchesFlag, registerStorageType, settings} from "./model.mjs";
 import {playSound} from "./sounds.mjs";
-import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
+import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, placeNewLootItem, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
 import {renderNaturalWeapon} from "./natural-weapons.mjs";
 import {installHudInventory} from "./hud.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "./transfers.mjs";
@@ -15,12 +15,15 @@ import {installLoot} from "./loot-ui.mjs";
 import {bindNpcContainerOpening, prepareNpcInventory, renderNpcInventorySettings} from "./npc-inventory.mjs";
 import {dropItemOnToken, handleTokenGearDrop, installTokenDrops} from "./token-drops.mjs";
 import {openSlotPicker} from "./slot-picker.mjs";
+import {installLayeredArmor, renderLayeredArmorStrength} from "./armor.mjs";
+import {LootActorSheet, registerLootActor} from "./loot-actor.mjs";
 
 Hooks.once("init", () => {
   if (game.system.id !== "swade") return;
   registerSettings();
   registerWeight();
   registerContainers();
+  registerLootActor();
   game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker,
     containerStorage: Object.freeze({CONTAINER, buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
       bulkEnabled, formatBulk, weightToBulk,
@@ -31,7 +34,11 @@ Hooks.once("init", () => {
       isGear, isNaturalWeapon, isContainer: item => item.type === CONTAINER || !!settings(item).container?.enabled})};
 });
 
-Hooks.once("setup", () => { if (game.system.id === "swade") installWeight(); });
+Hooks.once("setup", () => {
+  if (game.system.id !== "swade") return;
+  installWeight();
+  installLayeredArmor();
+});
 
 Hooks.once("ready", () => {
   if (game.system.id !== "swade") return;
@@ -44,6 +51,7 @@ Hooks.once("ready", () => {
   }
   Hooks.on("dropActorSheetData", transferActorDrop);
   Hooks.on("preCreateItem", preserveTransferPlacement);
+  Hooks.on("preCreateItem", placeNewLootItem);
   Hooks.on("preUpdateItem", checkQuantityUpdate);
   Hooks.on("preUpdateItem", checkBulkPlacementUpdate);
   Hooks.on("createItem", (item, options) => { if (!options?.sgiSwapStaging) refreshContainerSheets(item); });
@@ -55,7 +63,7 @@ Hooks.once("ready", () => {
   Hooks.on("preRenderApplicationV2", prepareNpcInventory);
   Hooks.on("renderApplicationV2", (app, root) => {
     renderInventory(app, root);
-    if (app instanceof ContainerSheet) root.classList.add("sbs-standard-swade-sheet");
+    if (app instanceof ContainerSheet || app instanceof LootActorSheet) root.classList.add("sbs-standard-swade-sheet");
     const item = app.document;
     renderNpcInventorySettings(app, root);
     bindNpcContainerOpening(app, root);
@@ -63,6 +71,7 @@ Hooks.once("ready", () => {
       renderContainerTab(app, root);
       renderEquippedWeight(app, root);
       renderNaturalWeapon(app, root);
+      renderLayeredArmorStrength(item, root);
     }
     if (!canConfigureItem(item) || !app.isEditable) return;
     const header = root.querySelector(".window-header");

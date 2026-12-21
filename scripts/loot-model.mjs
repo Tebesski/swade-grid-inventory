@@ -1,4 +1,4 @@
-import {CONTAINER, ID, baseSlots, buildState, inventoryParent, isNaturalWeapon, settings} from "./model.mjs";
+import {CONTAINER, ID, LOOT, LOOT_ROOT, baseSlots, buildState, inventoryParent, isNaturalWeapon, lootStorage, settings} from "./model.mjs";
 
 export const SEARCH_MS = 1000;
 export const MIN_SEARCH_MS = 650;
@@ -9,21 +9,38 @@ export function isLootContainer(item) {
   return item.type === CONTAINER || !!settings(item).container?.enabled || !!settings(item).slots?.length;
 }
 
-export function lootItems(actor, container = null, state = buildState([...actor.items], baseSlots(actor))) {
+export function lootItems(actor, container = null, state = buildState([...actor.items], baseSlots(actor), new Map(), false, lootStorage(actor))) {
   let scopes = lootScopes.get(state);
   if (!scopes) lootScopes.set(state, scopes = new Map());
   if (!scopes.has(container)) {
     const items = container === null
-      ? [...state.items.values()].filter(item => !inventoryParent(state, item.id))
+      ? state.rootStorage
+        ? state.gridItems.get(LOOT_ROOT).map(({item}) => item)
+        : [...state.items.values()].filter(item => !lootItemParent(state, item.id))
       : [...(state.gridItems.get(container) ?? []).map(entry => entry.item), ...(state.attachedItems.get(container) ?? [])];
-    scopes.set(container, items.filter(item => !isNaturalWeapon(item))
-      .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id.localeCompare(b.id)));
+    scopes.set(container, items.filter(item => !isNaturalWeapon(item)).sort(byLootOrder));
   }
   return scopes.get(container);
 }
 
+export function unplacedLootItems(state) {
+  return [...state.items.values()].filter(item => !state.placements.has(item.id)).sort(byLootOrder);
+}
+
+const byLootOrder = (a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id.localeCompare(b.id);
+
+export function lootItemParent(state, id) {
+  const parent = inventoryParent(state, id)?.id;
+  return parent === LOOT_ROOT ? undefined : parent;
+}
+
 export function isLootToken(token) {
-  return token?.actor?.type === "npc" && !!token.flags?.[ID]?.loot?.enabled;
+  const type = token?.actor?.type;
+  return type === LOOT || (type === "npc" && !!token.flags?.[ID]?.loot?.enabled);
+}
+
+export function isLootLocked(token) {
+  return token?.actor?.type === LOOT && token.actor.flags?.[ID]?.loot?.locked === true;
 }
 
 export function adjacentTokens(source, target) {

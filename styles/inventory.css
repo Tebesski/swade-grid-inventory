@@ -272,6 +272,18 @@
 .sgi-slot [data-sgi-slot-picker] { cursor: var(--cursor-pointer, pointer); }
 .sgi-slot-face { position: relative; width: min(100%, 52px); aspect-ratio: 1; }
 .sgi-slot-group .sgi-slot-face { width: min(100%, 30px); }
+.sgi-slot .sgi-slot-surface.sgi-slot-layers {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  overflow: visible;
+}
+.sgi-slot-layers > .sgi-item-slot {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
 .sgi-slot-face > .sgi-slot-picker-button {
   position: absolute;
   inset: auto -4px -3px auto;
@@ -340,6 +352,10 @@
   grid-auto-columns: var(--sgi-cell);
   grid-auto-rows: var(--sgi-cell);
   width: max-content;
+}
+
+.sgi-board > .sgi-grid {
+  grid-area: auto / auto / span var(--sgi-rows) / span var(--sgi-columns);
 }
 
 .sgi-grid {
@@ -482,6 +498,7 @@
   margin: 0;
   border: 0;
   border-radius: 0;
+  background-color: transparent;
   width: auto;
   height: auto;
   align-self: stretch;
@@ -593,6 +610,7 @@
   position: absolute;
   inset: 0;
 }
+.sgi-grid .sgi-item-art { background: transparent; }
 .sgi-slot .sgi-slot-icon-replace > :is(.sgi-item-art, .bm-tier-frame) { inset: var(--sgi-slot-item-inset); }
 .sgi-slot .sgi-slot-icon-replace > .sgi-item-art {
   width: calc(100% - 2 * var(--sgi-slot-item-inset));
@@ -613,6 +631,91 @@
   gap: 2px;
 }
 .sgi-list-rows { list-style: none; margin: 0; padding: 0; }
+.placeable-hud .control-icon.sgi-loot-control.active {
+  background: var(--button-hover-background-color, var(--color-warm-2));
+  color: var(--button-hover-text-color, white);
+  border-color: var(--control-active-border-color, var(--color-warm-2));
+}
+.sgi-loot-sheet-content { display: grid; gap: 8px; min-width: 0; }
+.sgi-loot-editor-header {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.sgi-loot-portrait {
+  box-sizing: border-box;
+  width: 52px;
+  height: 52px;
+  padding: 3px;
+  object-fit: contain;
+  background: var(--color-data-background, var(--input-background, rgb(128 128 128 / 25%)));
+  border: 1px solid var(--color-fieldset-border);
+  border-radius: var(--border-radius, 4px);
+}
+.sgi-loot-portrait[data-action] { cursor: pointer; }
+.sgi-loot-portrait[data-action]:is(:hover, :focus-visible) {
+  outline: 2px solid var(--color-text-hyperlink, currentColor);
+  outline-offset: 1px;
+}
+.sgi-loot-portrait[data-action]:hover { filter: brightness(.85); }
+.sgi-loot-editor-tools, .sgi-loot-settings fieldset { display: flex; gap: 6px; }
+.application.sgi-loot-settings {
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+}
+.sgi-loot-settings .window-content,
+.sgi-loot-settings .dialog-form {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.sgi-loot-settings .dialog-content {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sgi-loot-settings :is(.dialog-content > fieldset, .form-footer) { flex: none; }
+.sgi-loot-settings :is(fieldset, [data-loot-painter], .form-fields, file-picker, file-picker input) { min-width: 0; }
+.sgi-loot-settings fieldset { flex-direction: column; }
+.sgi-loot-settings .sgi-container-painter { margin: 0; }
+.sgi-layout.sgi-loot-editor-inventory { display: block; }
+.sgi-loot-editor .sgi-board-viewport { max-height: min(360px, 50vh); overflow: auto; }
+.sgi-loot-editor .sgi-item-list { max-height: min(300px, 40vh); overflow: auto; }
+.sgi-loot-unplaced {
+  margin-block-start: 8px;
+  border: 1px solid var(--color-fieldset-border);
+  border-radius: var(--border-radius, 4px);
+}
+.sgi-loot-unplaced > summary {
+  display: list-item;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.sgi-loot-sheet .sgi-loot-unplaced > summary::before { content: none; }
+.sgi-loot-unplaced > .sgi-item-list { padding: 0 8px 4px; }
+.sgi-loot-unplaced.sgi-drop-active { outline: 2px solid var(--color-text-hyperlink); }
+.sgi-loot-unplaced-count {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-inline-size: 1.45rem;
+  block-size: 1.45rem;
+  margin-inline-start: .45rem;
+  padding-inline: .2rem;
+  border-radius: 100vmax;
+  background: var(--sbs-accent, var(--color-level-error, #853f31));
+  color: var(--sbs-surface, white);
+  font-size: var(--font-size-11);
+  font-weight: bold;
+  vertical-align: middle;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sgi-loot-unplaced-count { animation: sgi-loot-unplaced-pulse 2.4s ease-in-out infinite; }
+}
+@keyframes sgi-loot-unplaced-pulse { 50% { opacity: .65; } }
+.sgi-layered-strength { flex-basis: 100%; }
 .sgi-loot-window .window-content { padding: 8px; }
 .sgi-loot-status { margin: 0 0 6px; font: inherit; }
 .sgi-loot-progress { height: 6px; margin-bottom: 8px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, currentColor 10%, transparent); }
@@ -620,9 +723,14 @@
 .sgi-loot-grid-viewport { max-height: 290px; overflow: auto; }
 .sgi-loot-body:has(.sgi-loot-grid-viewport) .sgi-loot-rows { max-height: 140px; margin-top: 6px; }
 .sgi-loot-grid-item > .sgi-loot-grid-open { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; cursor: pointer; }
-.sgi-loot-grid-item > .sgi-loot-take { position: absolute; z-index: 1; width: 24px; height: 24px; min-width: 0; min-height: 0; margin: 0; padding: 0; opacity: 0; background: var(--color-data-background, var(--input-background)); }
-.sgi-loot-grid-item:is(:hover, :focus-within) > .sgi-loot-take { opacity: 1; }
-.sgi-grid > .sgi-loot-hidden { min-height: 0; margin: 0; box-sizing: border-box; }
+.sgi-loot-grid-item > .sgi-loot-take { position: absolute; z-index: 1; width: min(22px, 44%); height: min(22px, 44%); min-width: 0; min-height: 0; margin: 0; padding: 0; opacity: 0; pointer-events: none; font-size: var(--font-size-11); background: var(--color-data-background, var(--input-background)); }
+.sgi-loot-grid-item:is(:hover, :focus-within) > .sgi-loot-take:not(:disabled) { opacity: 1; pointer-events: auto; }
+.sgi-loot-hatched-art {
+  filter: brightness(0) invert(.52);
+  mask-image: linear-gradient(135deg, #000 25%, transparent 25% 50%, #000 50% 75%, transparent 75%);
+  mask-size: 16px 16px;
+  animation: sgi-loot-art-hatch 1.2s linear infinite;
+}
 .sgi-loot-rows { list-style: none; padding: 0; margin: 0; max-height: 290px; overflow-y: auto; }
 .sgi-loot-row { display: grid; grid-template-columns: minmax(0, 1fr) 2em 26px; align-items: center; gap: 5px; padding: 3px; min-height: 36px; }
 .sgi-loot-row-new { animation: sgi-loot-reveal 320ms ease-out; }
@@ -632,14 +740,15 @@
 .sgi-loot-name { min-width: 0; overflow-wrap: anywhere; }
 .sgi-loot-quantity { grid-column: 2; grid-row: 1; text-align: right; font-variant-numeric: tabular-nums; }
 .sgi-loot-row > button:not(.sgi-loot-open) { width: 26px; height: 26px; margin: 0; padding: 0; }
-.sgi-loot-hidden { --sgi-hatch-color: color-mix(in srgb, currentColor 12%, transparent); position: relative; min-height: 36px; margin-block: 1px; border: 1px solid var(--color-fieldset-border, currentColor); background-image: linear-gradient(135deg, var(--sgi-hatch-color) 25%, transparent 25%, transparent 50%, var(--sgi-hatch-color) 50%, var(--sgi-hatch-color) 75%, transparent 75%); background-size: 16px 16px; animation: sgi-loot-hatch 1.2s linear infinite; overflow: hidden; }
+.sgi-loot-rows > .sgi-loot-hidden { --sgi-hatch-color: color-mix(in srgb, currentColor 12%, transparent); position: relative; min-height: 36px; margin-block: 1px; border: 1px solid var(--color-fieldset-border, currentColor); background-image: linear-gradient(135deg, var(--sgi-hatch-color) 25%, transparent 25%, transparent 50%, var(--sgi-hatch-color) 50%, var(--sgi-hatch-color) 75%, transparent 75%); background-size: 16px 16px; animation: sgi-loot-hatch 1.2s linear infinite; overflow: hidden; }
 .sgi-loot-amount { display: grid; grid-template-columns: minmax(0, 1fr) 5em; align-items: center; gap: 10px; }
-.sgi-loot-hidden.sgi-loot-searching { animation: sgi-loot-hatch 1.2s linear infinite, sgi-loot-search-start 280ms ease-out both; }
 @keyframes sgi-loot-overall-progress { from { transform: scaleX(var(--sgi-search-start, 0)); } to { transform: scaleX(var(--sgi-search-end, 1)); } }
 @keyframes sgi-loot-hatch { from { background-position: 0 0; } to { background-position: 16px 0; } }
+@keyframes sgi-loot-art-hatch { from { mask-position: 0 0; } to { mask-position: 16px 0; } }
 @keyframes sgi-loot-reveal { from { opacity: 0; filter: blur(5px); } to { opacity: 1; filter: blur(0); } }
-@keyframes sgi-loot-search-start { from { opacity: 0.45; filter: blur(2px); } to { opacity: 1; filter: blur(0); } }
-@media (prefers-reduced-motion: reduce) { .sgi-loot-hidden, .sgi-loot-hidden.sgi-loot-searching, .sgi-loot-row-new { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .sgi-loot-rows > .sgi-loot-hidden, .sgi-loot-hatched-art, .sgi-loot-row-new { animation: none; }
+}
 .sgi-natural-weapons { margin-bottom: 8px; }
 .sgi-natural-weapons > h4 { margin: 4px 0; font: inherit; font-weight: bold; }
 .sgi-list-heading {

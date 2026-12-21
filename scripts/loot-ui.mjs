@@ -1,4 +1,5 @@
-import {ID} from "./model.mjs";
+import {ID, LOOT} from "./model.mjs";
+import {t} from "./i18n.mjs";
 import {warn} from "./actions.mjs";
 import {node, renderGridSurface} from "./view.mjs";
 import {CELL} from "./board.mjs";
@@ -6,11 +7,43 @@ import {displayedShape} from "./container-shape.mjs";
 import {clipItemShape, renderItemRotation} from "./item-shape.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {playFileSound} from "./sounds.mjs";
-import {adjacentTokens, isLootToken} from "./loot-model.mjs";
+import {adjacentTokens, isLootLocked, isLootToken} from "./loot-model.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
 
 const windows = new Map();
+const tileKeys = new WeakMap();
 const {ApplicationV2, DialogV2} = foundry.applications.api;
+
+function syncChildren(parent, children) {
+  const keep = new Set(children);
+  for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+  let next = parent.firstElementChild;
+  for (const child of children) {
+    if (child === next) next = next.nextElementSibling;
+    else parent.insertBefore(child, next);
+  }
+}
+
+function syncLootTiles(current, incoming) {
+  // Retain unchanged artwork so its mask animation and image paint do not restart.
+  const existing = new Map();
+  const children = [];
+  for (const child of current.children) {
+    if (tileKeys.has(child)) existing.set(tileKeys.get(child), child);
+    else children.push(child);
+  }
+  for (const candidate of incoming.children) {
+    const key = tileKeys.get(candidate);
+    if (key === undefined) continue;
+    const tile = existing.get(key);
+    if (tile && candidate.classList.contains("sgi-loot-hidden")) {
+      tile.classList.toggle("sgi-loot-searching", candidate.classList.contains("sgi-loot-searching"));
+      tile.setAttribute("aria-label", candidate.getAttribute("aria-label"));
+    }
+    children.push(tile ?? candidate);
+  }
+  syncChildren(current, children);
+}
 
 function queueRefresh(app) {
   clearTimeout(app.refreshTimer);
@@ -54,6 +87,8 @@ export function playerLooter(token) {
 }
 
 class LootWindow extends ApplicationV2 {
+  #placeNearToken = true;
+
   static DEFAULT_OPTIONS = {
     classes: ["swade", "sgi-loot-window", "sbs-standard-swade-sheet"],
     position: {width: 350, height: "auto"},
@@ -73,8 +108,13 @@ class LootWindow extends ApplicationV2 {
   async open() {
     await this.updateSearch("open");
     this.revealed = new Set(this.data.items.filter(item => !item.hidden).map(item => item.id));
-    if (this.closed) return;
+    if (this.closed || isLootLocked(this.token)) return;
     await this.render({force: true});
+    if (isLootLocked(this.token)) {
+      await this.close();
+      return;
+    }
+    this.token.object?.renderFlags.set({refreshState: true});
     void playFileSound(this.data.sounds.open);
     this.schedule();
   }
@@ -124,17 +164,21 @@ class LootWindow extends ApplicationV2 {
     return element;
   }
 
-  openControl(doc, item, grid = false) {
-    const open = node(doc, "button", grid ? "sgi-loot-grid-open" : "sgi-loot-open");
-    open.type = "button";
-    open.setAttribute("aria-label", `Open ${item.name}`);
-    open.dataset.tooltipText = item.name;
+  itemImage(doc, item, grid) {
     const image = node(doc, "img", grid ? "sgi-item-art" : "");
     image.src = item.img || "icons/svg/item-bag.svg";
     image.alt = "";
     image.draggable = false;
     if (grid) setArtworkFill(image, item.fillImage);
-    open.append(image);
+    return image;
+  }
+
+  openControl(doc, item, grid = false) {
+    const open = node(doc, "button", grid ? "sgi-loot-grid-open" : "sgi-loot-open");
+    open.type = "button";
+    open.setAttribute("aria-label", `Open ${item.name}`);
+    open.dataset.tooltipText = item.name;
+    open.append(this.itemImage(doc, item, grid));
     if (!grid) open.append(node(doc, "span", "sgi-loot-name", item.name));
     open.addEventListener("click", () => void this.inspect(item).catch(warn));
     return open;
@@ -155,9 +199,9 @@ class LootWindow extends ApplicationV2 {
     const board = node(doc, "div", "sgi-board");
     board.style.setProperty("--sgi-cell", `${CELL}px`);
     const grid = {...this.data.grid, item: {id: this.container, name: this.data.name}};
+    viewport.dataset.sgiLootGrid = JSON.stringify(grid);
     const region = displayedShape(grid);
-    const surface = renderGridSurface(doc, grid);
-    surface.style.gridArea = `1 / 1 / span ${region.height} / span ${region.width}`;
+    const surface = renderGridSurface(doc, grid, region);
     for (const item of this.data.items) {
       if (!item.footprint) continue;
       const {x, y, width, height, rotated} = item.footprint;
@@ -165,8 +209,14 @@ class LootWindow extends ApplicationV2 {
       tile.classList.add("sgi-item", "sgi-item-grid", "sgi-loot-grid-item");
       tile.style.gridArea = `${y - region.y + 1} / ${x - region.x + 1} / span ${height} / span ${width}`;
       if (item.footprint.runs) clipItemShape(tile, item.footprint);
-      if (!item.hidden) {
-        renderItemRotation(tile, rotated);
+      renderItemRotation(tile, rotated);
+      if (item.hidden) {
+        const image = this.itemImage(doc, item, true);
+        image.classList.add("sgi-loot-hatched-art");
+        tile.append(image);
+        tileKeys.set(tile, JSON.stringify([item.footprint, item.img, item.fillImage]));
+      } else {
+        tileKeys.set(tile, this.revealedKey(item));
         if (!this.revealed.has(item.id)) tile.classList.add("sgi-loot-row-new");
         tile.append(this.openControl(doc, item, true), this.takeControl(doc, item));
         if (item.quantity > 1) tile.append(node(doc, "span", "sgi-qty", `×${item.quantity}`));
@@ -182,34 +232,54 @@ class LootWindow extends ApplicationV2 {
     const rows = node(doc, "ol", "sgi-loot-rows");
     for (const item of items) {
       if (item.hidden) {
-        rows.append(this.hiddenItem(doc, item));
+        const row = this.hiddenItem(doc, item);
+        tileKeys.set(row, item.row);
+        rows.append(row);
         continue;
       }
       const row = node(doc, "li", "sgi-loot-row");
+      tileKeys.set(row, this.revealedKey(item));
       if (!this.revealed.has(item.id)) row.classList.add("sgi-loot-row-new");
       row.append(this.openControl(doc, item));
       row.append(node(doc, "span", "sgi-loot-quantity", `×${item.quantity}`), this.takeControl(doc, item));
       rows.append(row);
     }
     if (!this.data.items.length) {
-      rows.append(node(doc, "li", "hint", "No loot remaining."));
+      const empty = node(doc, "li", "hint", "No loot remaining.");
+      tileKeys.set(empty, "empty");
+      rows.append(empty);
     }
     return rows;
   }
 
+  revealedKey(item) {
+    return JSON.stringify([item.id, item.name, item.img, item.quantity, item.container, item.footprint, item.fillImage]);
+  }
+
   _replaceHTML(result, content) {
-    const positions = [".sgi-loot-rows", ".sgi-loot-grid-viewport"].map(selector => {
-      const element = content.querySelector(selector);
-      return {selector, left: element?.scrollLeft ?? 0, top: element?.scrollTop ?? 0};
-    });
-    content.replaceChildren(result);
-    for (const {selector, left, top} of positions) {
-      const element = content.querySelector(selector);
-      if (element) {
-        element.scrollLeft = left;
-        element.scrollTop = top;
-      }
+    const body = content.querySelector(".sgi-loot-body");
+    if (!body) {
+      content.replaceChildren(result);
+      return;
     }
+    const rows = body.querySelector(".sgi-loot-rows");
+    const viewport = body.querySelector(".sgi-loot-grid-viewport");
+    let replacementViewport;
+    const scroll = viewport && [viewport.scrollLeft, viewport.scrollTop];
+    const children = [...result.children].map(child => {
+      if (rows && child.classList.contains("sgi-loot-rows")) {
+        syncLootTiles(rows, child);
+        return rows;
+      }
+      if (viewport && child.dataset.sgiLootGrid === viewport.dataset.sgiLootGrid) {
+        syncLootTiles(viewport.querySelector(".sgi-grid"), child.querySelector(".sgi-grid"));
+        return viewport;
+      }
+      if (child.classList.contains("sgi-loot-grid-viewport")) replacementViewport = child;
+      return child;
+    });
+    syncChildren(body, children);
+    if (scroll && replacementViewport) replacementViewport.scrollTo(...scroll);
   }
 
   _onRender(context, options) {
@@ -220,29 +290,28 @@ class LootWindow extends ApplicationV2 {
       const header = this.element.querySelector(".window-header");
       const button = node(this.element.ownerDocument, "button", "header-control icon fa-solid fa-user sgi-loot-actor");
       button.type = "button";
-      button.setAttribute("aria-label", "Open NPC sheet");
-      button.dataset.tooltipText = "Open NPC sheet";
+      const title = this.token.actor.type === LOOT
+        ? t("swade-grid-inventory.Loot.OpenSheet") : "Open NPC sheet";
+      button.setAttribute("aria-label", title);
+      button.dataset.tooltipText = title;
       button.addEventListener("click", () => void this.token.actor.sheet.render({force: true}));
       header?.querySelector('[data-action="close"]')?.before(button);
     }
   }
 
   _updatePosition(position) {
-    const result = super._updatePosition(position);
+    if (!this.#placeNearToken || !this.element?.isConnected) return super._updatePosition(position);
+    this.#placeNearToken = false;
     const object = this.token?.object;
-    if (!this.element?.isConnected || !object) return result;
+    const canvasView = canvas.app?.view;
+    if (!object || !canvasView) return super._updatePosition(position);
     const bounds = object.getBounds();
-    const view = canvas.app.view.getBoundingClientRect();
-    const width = Number(result.width) || this.element.offsetWidth;
-    const height = this.element.offsetHeight;
+    const view = canvasView.getBoundingClientRect();
+    const width = (Number(position.width) || this.element.offsetWidth) * (position.scale ?? 1);
     const right = view.left + bounds.x + bounds.width + 8;
-    const left = right + width <= window.innerWidth ? right : view.left + bounds.x - width - 8;
-    return {...result, left: Math.max(4, Math.min(left, window.innerWidth - width - 4)),
-      top: Math.max(4, Math.min(view.top + bounds.y, window.innerHeight - height - 4))};
-  }
-
-  anchor() {
-    if (this.rendered && this.element?.isConnected) this.setPosition({});
+    const viewportWidth = this.element.ownerDocument.documentElement.clientWidth;
+    const left = right + width <= viewportWidth ? right : view.left + bounds.x - width - 8;
+    return super._updatePosition({...position, left, top: view.top + bounds.y});
   }
 
   bringToFront() {
@@ -323,7 +392,7 @@ class LootWindow extends ApplicationV2 {
   }
 
   fail(error) {
-    warn(error);
+    if (!isLootLocked(this.token)) warn(error);
     void this.close();
   }
 
@@ -333,6 +402,7 @@ class LootWindow extends ApplicationV2 {
     clearTimeout(this.refreshTimer);
     this.stopLoop();
     windows.delete(`${this.token.uuid}:${this.container ?? ""}`);
+    this.token.object?.renderFlags.set({refreshState: true});
     void this.request("pause").catch(() => {});
     void playFileSound(this.data?.sounds.close);
     return super._onClose(options);
@@ -340,6 +410,10 @@ class LootWindow extends ApplicationV2 {
 }
 
 export async function openLoot(token, container = null, character = null) {
+  if (isLootLocked(token)) {
+    if (!container && token.actor.isOwner) await token.actor.sheet.render({force: true});
+    return;
+  }
   const key = `${token.uuid}:${container?.id ?? ""}`;
   const existing = windows.get(key);
   if (existing) {
@@ -353,22 +427,32 @@ export async function openLoot(token, container = null, character = null) {
   try {
     await app.open();
   } catch (error) {
-    windows.delete(key);
-    throw error;
+    if (!isLootLocked(token)) throw error;
+  } finally {
+    if (!app.rendered) windows.delete(key);
   }
+}
+
+const lootSounds = [["open", "OpenSound"], ["close", "CloseSound"], ["search", "SearchSound"]];
+
+export function lootSoundFields(sounds = {}) {
+  const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
+  return lootSounds.map(([key, label]) =>
+    `<div class="form-group"><label for="sgi-loot-sound-${key}">${t(`swade-grid-inventory.Loot.${label}`)}</label><div class="form-fields"><file-picker id="sgi-loot-sound-${key}" name="${key}" type="audio" value="${escape(sounds[key])}"></file-picker></div></div>`).join("");
+}
+
+export function readLootSounds(form) {
+  return Object.fromEntries(lootSounds.map(([key]) => [key, form.querySelector(`file-picker[name="${key}"]`).value.trim()]));
 }
 
 export async function editTokenInventory(token) {
   if (!game.user.isGM || (token.actor?.type ?? token.type) !== "npc") return;
-  const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
   const sounds = token.flags?.[ID]?.loot?.sounds ?? {};
-  const fields = [["open", "Open loot"], ["close", "Close loot"], ["search", "Looting loop"]];
   const result = await DialogV2.wait({
     classes: ["sbs-standard-swade-sheet"],
     window: {title: `${token.name} — Inventory settings`}, position: {width: 400},
-    content: fields.map(([key, label]) => `<div class="form-group"><label>${label}</label><div class="form-fields"><file-picker name="${key}" type="audio" value="${escape(sounds[key])}"></file-picker></div></div>`).join(""),
-    buttons: [{action: "save", label: "Save", default: true, callback: (event, button) =>
-      Object.fromEntries(fields.map(([key]) => [key, button.form.querySelector(`file-picker[name="${key}"]`).value.trim()]))}],
+    content: lootSoundFields(sounds),
+    buttons: [{action: "save", label: "Save", default: true, callback: (_event, {form}) => readLootSounds(form)}],
     rejectClose: false
   });
   if (result && typeof result === "object") await token.setFlag(ID, "loot.sounds", result);
@@ -376,6 +460,36 @@ export async function editTokenInventory(token) {
 
 export function renderLootHUD(app, root) {
   const token = app.document ?? app.object?.document;
+  if (token?.actor?.type === LOOT) {
+    root.querySelectorAll('[data-action="target"], [data-action="combat"], [data-palette="movementActions"]')
+      .forEach(control => control.remove());
+    root.querySelector(".sgi-loot-lock")?.remove();
+    const config = root.querySelector('[data-action="config"]');
+    const column = root.querySelector(".col.left");
+    if (token.actor.isOwner && (config || column)) {
+      const toggle = node(root.ownerDocument, "button", "control-icon sgi-loot-control sgi-loot-lock");
+      toggle.type = "button";
+      const refresh = () => {
+        const locked = isLootLocked(token);
+        const label = t(locked ? "swade-grid-inventory.Loot.Unlock" : "swade-grid-inventory.Loot.Lock");
+        toggle.classList.toggle("active", locked);
+        toggle.setAttribute("aria-pressed", String(locked));
+        toggle.setAttribute("aria-label", label);
+        toggle.dataset.tooltipText = label;
+      };
+      refresh();
+      toggle.append(node(root.ownerDocument, "i", "fa-solid fa-key"));
+      toggle.addEventListener("click", event => {
+        event.stopPropagation();
+        toggle.disabled = true;
+        void token.actor.setFlag(ID, "loot.locked", !isLootLocked(token)).then(refresh)
+          .catch(warn).finally(() => { toggle.disabled = false; });
+      });
+      if (config) config.after(toggle);
+      else column.append(toggle);
+    }
+    return;
+  }
   if (!game.user.isGM || token?.actor?.type !== "npc") return;
   root.querySelectorAll(".sgi-loot-control").forEach(element => element.remove());
   const config = root.querySelector('[data-action="config"]');
@@ -401,6 +515,37 @@ export function renderLootHUD(app, root) {
 export function installLoot() {
   installLootService();
   const prototype = CONFIG.Token.objectClass.prototype;
+  const animate = prototype.animate;
+  prototype.animate = function (to, options) {
+    return animate.call(this, to, this.actor?.type === LOOT ? {...options, duration: 0} : options);
+  };
+  const setTarget = prototype.setTarget;
+  prototype.setTarget = function (target = true, options) {
+    if (!target || this.actor?.type !== LOOT) return setTarget.call(this, target, options);
+  };
+  const updateTarget = prototype._updateTarget;
+  prototype._updateTarget = function (target, user) {
+    if (!target || this.actor?.type !== LOOT) return updateTarget.call(this, target, user);
+  };
+  const targets = foundry.canvas.placeables.tokens.UserTargets.prototype;
+  const addTarget = targets.add;
+  targets.add = function (token) {
+    return token.actor?.type === LOOT ? this : addTarget.call(this, token);
+  };
+  const layer = CONFIG.Canvas.layers.tokens.layerClass.prototype;
+  const setTargets = layer.setTargets;
+  layer.setTargets = function (ids, options) {
+    return setTargets.call(this, [...ids].filter(id => this.get(id)?.actor?.type !== LOOT), options);
+  };
+  const tokenClass = CONFIG.Token.documentClass;
+  const createCombatants = tokenClass.createCombatants;
+  tokenClass.createCombatants = async function (tokens, options) {
+    const eligible = [...tokens].filter(token => token.actor?.type !== LOOT);
+    return eligible.length ? createCombatants.call(this, eligible, options) : [];
+  };
+  Hooks.on("preCreateCombatant", combatant => {
+    if ((combatant.token?.actor ?? combatant.actor)?.type === LOOT) return false;
+  });
   const canView = prototype._canView;
   const doubleClick = prototype._onClickLeft2;
   prototype._canView = function (...args) {
@@ -419,32 +564,82 @@ export function installLoot() {
     manager.callbacks.clickLeft2 = prototype._onClickLeft2;
   }
   Hooks.on("renderTokenHUD", renderLootHUD);
-  let anchorFrame = null;
-  const reposition = () => {
-    if (!windows.size || anchorFrame !== null) return;
-    anchorFrame = requestAnimationFrame(() => {
-      anchorFrame = null;
-      for (const app of windows.values()) app.anchor();
-    });
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const blinking = new Set();
+  let ticker;
+  const fullyVisible = token => {
+    if (token.hover) return true;
+    for (const app of windows.values()) {
+      if (app.rendered && app.token.uuid === token.document.uuid) return true;
+    }
+    return false;
   };
-  Hooks.on("canvasPan", reposition);
+  const tick = () => {
+    const pulse = .7 + .3 * Math.cos(performance.now() * 2 * Math.PI / 3600);
+    for (const token of blinking) {
+      if (!token.mesh || token.mesh.destroyed || token.document.hidden || !token.visible) continue;
+      token.mesh.alpha = fullyVisible(token) ? 1 : token.alpha * token.document.alpha * pulse;
+    }
+  };
+  const stopBlinking = token => {
+    if (!blinking.delete(token)) return false;
+    if (!blinking.size) {
+      ticker?.remove(tick);
+      ticker = undefined;
+    }
+    return true;
+  };
+  const syncBlinking = token => {
+    const enabled = token.actor?.type === LOOT && token.actor.flags?.[ID]?.loot?.blinking === true
+      && !reducedMotion.matches;
+    if (enabled) {
+      blinking.add(token);
+      if (!ticker && canvas.app?.ticker) {
+        ticker = canvas.app.ticker;
+        ticker.add(tick);
+      }
+    } else if (stopBlinking(token)) token.renderFlags.set({refreshState: true});
+  };
+  const syncScene = () => { for (const token of canvas.tokens?.placeables ?? []) syncBlinking(token); };
+  syncScene();
+  reducedMotion.addEventListener("change", syncScene);
+  Hooks.on("canvasReady", syncScene);
+  Hooks.on("drawToken", syncBlinking);
+  Hooks.on("destroyToken", stopBlinking);
   const validate = changed => {
     if (!windows.size) return;
     const uuid = (changed.document ?? changed).uuid;
     for (const app of windows.values()) {
       if (app.token.uuid !== uuid && app.looter?.uuid !== uuid) continue;
-      if (!isLootToken(app.token) || (!game.user.isGM && (app.token.hidden || !adjacentTokens(app.looter, app.token)))) void app.close();
-      else reposition();
+      if (!isLootToken(app.token) || isLootLocked(app.token)
+        || (!game.user.isGM && (app.token.hidden || !adjacentTokens(app.looter, app.token)))) {
+        if (app.rendered) void app.close();
+      }
     }
   };
-  Hooks.on("updateToken", validate);
+  Hooks.on("updateToken", token => {
+    if (token.actor?.type === LOOT) {
+      for (const user of token.object?.targeted ?? []) token.object._updateTarget(false, user);
+    }
+    if (token.object) syncBlinking(token.object);
+    validate(token);
+  });
   Hooks.on("refreshToken", (token, flags) => {
+    if (token.actor?.type === LOOT && token.mesh && !token.document.hidden
+      && fullyVisible(token)) {
+      token.mesh.alpha = 1;
+    }
     if (flags.refreshPosition || flags.refreshElevation || flags.refreshShape || flags.refreshSize || flags.refreshVisibility) validate(token);
   });
   Hooks.on("deleteToken", token => {
     for (const app of windows.values()) if (app.token.uuid === token.uuid) void app.close();
   });
-  Hooks.on("canvasTearDown", () => { for (const app of windows.values()) void app.close(); });
+  Hooks.on("canvasTearDown", () => {
+    ticker?.remove(tick);
+    ticker = undefined;
+    blinking.clear();
+    for (const app of windows.values()) void app.close();
+  });
   onLootChanged(uuid => {
     for (const app of windows.values()) {
       if (app.token.uuid === uuid || app.data?.actor === uuid) queueRefresh(app);
@@ -458,5 +653,19 @@ export function installLoot() {
   };
   Hooks.on("createItem", (item, options) => { if (!options?.sgiSwapStaging) refreshForItem(item); });
   for (const event of ["updateItem", "deleteItem"]) Hooks.on(event, refreshForItem);
+  Hooks.on("updateActor", actor => {
+    if (actor.type !== LOOT) return;
+    for (const token of canvas.tokens?.placeables ?? []) {
+      if (token.actor?.uuid !== actor.uuid) continue;
+      syncBlinking(token);
+      if (token.hasActiveHUD) void token.layer.hud.render();
+    }
+    for (const app of windows.values()) {
+      if (app.token.actor?.uuid !== actor.uuid) continue;
+      if (isLootLocked(app.token)) {
+        if (app.rendered) void app.close();
+      } else queueRefresh(app);
+    }
+  });
 }
 

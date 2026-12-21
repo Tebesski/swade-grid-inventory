@@ -1,8 +1,8 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {
-  HANDS, baseSlots, canEquipInSlot, dimensions, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop,
-  isNaturalWeapon, settings, slotOccupant, storageError
+  HANDS, baseSlots, canEquipInSlot, canLayerArmor, dimensions, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop,
+  isNaturalWeapon, settings, slotItems, storageError
 } from "./model.mjs";
 import {belongsTo, canSplit, duplicateItem, equip, grip, move, previewSwap, remove, retrieve, rotate, rotation, splitStack, store, stow, toggleEquip, trySwap, warn} from "./actions.mjs";
 import {editItem} from "./config.mjs";
@@ -56,12 +56,12 @@ function makeMenu(layout, selector, entries, {eventName, relative, cssClass}) {
 }
 
 function slotChoices(slot, actor, state) {
-  const occupied = slotOccupant(state, slot.id);
+  const occupied = new Set(slotItems(state, slot.id).map(item => item.id));
   const items = [...state.items.values()];
   const definitions = baseSlots(actor);
   const choices = [];
   for (const item of items) {
-    if (item.id === occupied?.id) continue;
+    if (occupied.has(item.id)) continue;
     const placement = equipmentPlacement(item, slot.id, rotation(state, item), state.placements.get(item.id));
     if (canEquipInSlot(state, items, definitions, item, slot, placement)) choices.push(item);
   }
@@ -133,6 +133,7 @@ function placementPreview(layout, item, target, state) {
   const id = CSS.escape(slot ? target.slot : target.container);
   const surface = layout.querySelector(slot ? `[data-sgi-slot="${id}"] .sgi-slot-surface` : `[data-sgi-grid="${id}"]`);
   if (!surface || surface.closest("[hidden]")) return;
+  if (slot && canLayerArmor(state.slots.get(target.slot), item, slotItems(state, target.slot)[0])) return;
   const doc = layout.ownerDocument;
   const preview = node(doc, "span", slot ? "sgi-item sgi-item-slot sgi-slot-landing" : "sgi-item sgi-item-grid sgi-grid-landing");
   preview.setAttribute("aria-hidden", "true");
@@ -318,6 +319,10 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     }
     return cachedFit.target;
   }
+  function exactGridDrop(pickup, current, item, container) {
+    return pickup?.exactGridDrop || (current.rootStorage?.item.id === container
+      && pickup?.actor.uuid === actor.uuid && !current.placements.has(item.id));
+  }
   dropRoot.addEventListener("dragover", event => {
     const pickup = activePickup(event);
     const tile = getTile(event);
@@ -373,7 +378,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     lastGridHover = {item, rotated, x: atPointer.x, y: atPointer.y};
     const grid = state.grids.get(atPointer.container);
     let placement = atPointer;
-    if (!pickup.exactGridDrop) {
+    if (!exactGridDrop(pickup, state, item, atPointer.container)) {
       const position = grid.pattern ? `${atPointer.x}:${atPointer.y}` : "";
       placement = hoverFit(item, rotated, position, () => gridDrop(state, item, atPointer));
     }
@@ -473,9 +478,11 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       if (local && listed && exchange && exchange.id !== item.id && !isNaturalWeapon(exchange)
         && state.placements.get(item.id)?.kind === "slot") {
         const origin = state.placements.get(item.id);
-        await place(exchange, onPlanned => move(actor, exchange, current => equipmentPlacement(exchange,
-          origin.slot, rotation(current, exchange), current.placements.get(exchange.id)), {onPlanned}), pickup?.tile);
-        return;
+        if (!canLayerArmor(state.slots.get(origin.slot), item, exchange)) {
+          await place(exchange, onPlanned => move(actor, exchange, current => equipmentPlacement(exchange,
+            origin.slot, rotation(current, exchange), current.placements.get(exchange.id)), {onPlanned}), pickup?.tile);
+          return;
+        }
       }
       if (exchange && !listed) {
         const swapped = await place(item, onPlanned => trySwap(actor, item, exchange, pickup?.rotated, onPlanned), pickup?.tile);
@@ -505,7 +512,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
         }
         if (point) {
           const requested = gridTarget(surface, point, candidate, rotated, pickup?.offset);
-          const fitted = pickup?.exactGridDrop ? requested : gridDrop(current, candidate, requested);
+          const fitted = exactGridDrop(pickup, current, candidate, requested) ? requested : gridDrop(current, candidate, requested);
           if (!fitted) throw new Error(fallbackError(current, candidate, requested.container));
           return fitted;
         }

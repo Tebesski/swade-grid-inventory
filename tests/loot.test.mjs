@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {CONTAINER, ID} from "../scripts/model.mjs";
-import {adjacentTokens, isLootToken, lootItems, overallSearch, searchProgress, advanceSearch} from "../scripts/loot-model.mjs";
+import {CONTAINER, ID, LOOT, LOOT_ROOT, buildState, findSpace, fitLootGrid, gridError, lootStorage} from "../scripts/model.mjs";
+import {adjacentTokens, isLootToken, lootItems, overallSearch, searchProgress, advanceSearch, unplacedLootItems} from "../scripts/loot-model.mjs";
 import {installLootService} from "../scripts/loot-service.mjs";
 
 test("loot adjacency covers occupied token squares, larger tokens, elevations and gridless reach", () => {
@@ -52,6 +52,52 @@ test("overall search advances within an item and retains completed work after lo
   progress = searchProgress(remainingItems, progress);
   assert.equal(overallSearch(remainingItems, progress, progress.duration / 2).fraction, 0.5);
   assert.equal(overallSearch([], searchProgress([], progress), 0).fraction, 1);
+});
+
+test("dedicated Loot actors keep Unplaced items out of the loot and out of layout conversion", () => {
+  const loot = {type: LOOT, name: "Supply cache"};
+  assert.ok(isLootToken({actor: loot}));
+  const direct = (id, type = "gear", extra = {}) => ({id, type, name: id, system: {weight: 1000, quantity: 100}, ...extra});
+  const listed = {kind: "grid", container: LOOT_ROOT};
+  const food = direct("food", "gear", {flags: {[ID]: {placement: listed}}});
+  const bag = direct("bag", CONTAINER, {flags: {[ID]: {placement: listed}}});
+  const nested = direct("gem", "gear", {flags: {[ID]: {placement: {kind: "grid", container: bag.id, x: 0, y: 0}}}});
+  const large = direct("large", "weapon", {flags: {[ID]: {item: {width: 5, height: 5}, placement: listed}}});
+  const coins = direct("coins");
+  const items = [food, bag, nested, large, coins];
+  loot.items = items;
+  const list = lootStorage(loot);
+  const original = buildState(items, [], new Map(), false, list);
+  assert.equal(list.list, true);
+  assert.equal(findSpace(original, large).container, LOOT_ROOT);
+  assert.deepEqual(lootItems(loot, null, original), [bag, food, large]);
+  assert.deepEqual(unplacedLootItems(original), [coins]);
+  const root = lootStorage(loot, {enabled: true, pattern: ["##", ".#"]});
+  const changes = fitLootGrid(items, original, root);
+  const state = buildState(items, [], changes, false, root);
+  assert.ok(changes.has(food.id) && changes.has(bag.id));
+  assert.equal(changes.get(large.id).kind, "loose");
+  assert.ok(!changes.has(nested.id) && !changes.has(coins.id));
+  assert.match(gridError(state, large, {kind: "grid", container: LOOT_ROOT, x: 0, y: 0}), /beyond/);
+  assert.deepEqual(lootItems(loot, null, state), [bag, food]);
+  assert.deepEqual(lootItems(loot, bag.id, state), [nested]);
+  assert.deepEqual(unplacedLootItems(state), [coins, large]);
+
+  for (const item of items) if (changes.has(item.id)) item.flags[ID].placement = changes.get(item.id);
+  const rejected = direct("rejected", "gear", {
+    flags: {[ID]: {placement: {...listed, x: 4, y: 4}}}
+  });
+  items.push(rejected);
+  const current = buildState(items, [], new Map(), false, root);
+  const expanded = lootStorage(loot, {enabled: true, width: 6, height: 6});
+  for (const target of [list, expanded]) {
+    const changed = fitLootGrid(items, current, target);
+    assert.deepEqual([...changed.keys()], [rejected.id]);
+    assert.equal(changed.get(rejected.id).kind, "loose");
+    const updated = buildState(items, [], changed, false, target);
+    assert.deepEqual(lootItems(loot, null, updated), [bag, food]);
+    assert.deepEqual(unplacedLootItems(updated), [coins, large, rejected]);
+  }
 });
 
 test("GM loot service resumes individual searches, validates access, and transfers revealed items", async () => {
@@ -181,8 +227,8 @@ test("GM loot service resumes individual searches, validates access, and transfe
     assert.equal(result.pending, false);
     assert.equal(npc.items.has("b"), true);
     const pack = makeItem("d", CONTAINER, {flags: {[ID]: {item: {container: {pattern: ["###", "#.#", "###"]}}}}});
-    makeItem("e", "gear", {system: {quantity: 3, equipStatus: 1, description: "<p>Inside the pack</p>"},
-      flags: {[ID]: {item: {width: 2, height: 1},
+    makeItem("e", "gear", {img: "icons/loot.png", system: {quantity: 3, equipStatus: 1, description: "<p>Inside the pack</p>"},
+      flags: {[ID]: {item: {width: 2, height: 1, fillImage: true},
         placement: {kind: "grid", container: "d", x: 0, y: 0, rotated: 3}}}});
     result = await send(alice, "refresh");
     assert.equal(result.items.length, 2, "Nested contents must appear only inside their container.");
@@ -196,6 +242,9 @@ test("GM loot service resumes individual searches, validates access, and transfe
     assert.deepEqual(result.grid.pattern, ["###", "#.#", "###"]);
     assert.deepEqual(result.items[0].footprint, {x: 0, y: 0, width: 1, height: 2, rotated: 3});
     assert.equal(result.items[0].name, undefined);
+    assert.equal(result.items[0].id, undefined);
+    assert.equal(result.items[0].img, "icons/loot.png");
+    assert.equal(result.items[0].fillImage, true);
     assert.equal(result.overall.fraction, 0);
     now += 1000;
     result = await send(alice, "step", undefined, {container: "d"});
@@ -218,6 +267,20 @@ test("GM loot service resumes individual searches, validates access, and transfe
     await send(alice, "take", "e", {container: "d", quantity: 2});
     assert.equal(npc.items.has("e"), false);
     assert.equal((await send(alice, "refresh", undefined, {container: "d"})).overall.fraction, 1);
+    npc.type = LOOT;
+    npc.flags = {[ID]: {loot: {grid: {enabled: true, width: 4, height: 4}}}};
+    assert.deepEqual((await send(alice, "refresh")).items, []);
+    await assert.rejects(send(alice, "take", "c"), /Search this item/);
+    await assert.rejects(send(alice, "open", undefined, {container: "d"}), /no longer available/);
+    npc.flags[ID].loot.locked = true;
+    for (const user of [alice, gm]) {
+      for (const action of ["open", "refresh", "step", "take", "describe", "deposit"]) {
+        await assert.rejects(send(user, action, "c"), /loot is locked/);
+      }
+    }
+    await send(alice, "pause");
+    npc.flags[ID].loot.locked = false;
+    assert.deepEqual((await send(alice, "open")).items, []);
   } finally {
     Date.now = realNow;
     Math.random = realRandom;

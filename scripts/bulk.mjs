@@ -1,4 +1,5 @@
 import {t} from "./i18n.mjs";
+import {isActiveSlotItem} from "./model.mjs";
 
 const ID = "swade-grid-inventory";
 const EPSILON = 1e-8;
@@ -69,7 +70,7 @@ export function parentId(state, id) {
 function directlyEquipped(state, item) {
   const placement = state.placements.get(item.id);
   return placement?.kind === "slot" && !state.attachmentSlots.has(placement.slot)
-    && state.occupants.get(placement.slot)?.id === item.id;
+    && isActiveSlotItem(state, placement.slot, item.id);
 }
 
 function ownBulk(item, equipped, unit) {
@@ -108,6 +109,7 @@ export function bulkLeafStorageError(state, item, grid) {
   function propagate(id, delta) {
     for (; id && Math.abs(delta) > EPSILON; id = parentId(state, id)) {
       const parent = state.items.get(id);
+      if (!parent) break;
       const before = totals.contents.get(id) + (deltas.get(id) ?? 0);
       deltas.set(id, (deltas.get(id) ?? 0) + delta);
       delta = discountedContents(state, parent, before + delta) - discountedContents(state, parent, before);
@@ -126,7 +128,7 @@ export function bulkTotals(state) {
     if (visiting.has(item.id)) return 0;
     visiting.add(item.id);
     const slot = state.placements.get(item.id)?.slot;
-    const equipped = state.occupants.get(slot)?.id === item.id && (item.type !== "armor"
+    const equipped = isActiveSlotItem(state, slot, item.id) && (item.type !== "armor"
       || state.equipStatuses.get(item.id) === 3
         && !["main-hand", "off-hand"].includes(slot) && !state.attachmentSlots.has(slot));
     let own = ownBulk(item, equipped && equippedWeight, unit);

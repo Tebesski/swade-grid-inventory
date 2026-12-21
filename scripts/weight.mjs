@@ -1,5 +1,5 @@
 import {t as sbsI18n} from "./i18n.mjs";
-import {BUILTIN_TYPES, EQUIP, ID, defaultEquippedWeightOf, equippedWeightOf, inventoryParent, settings, weightOf} from "./model.mjs";
+import {BUILTIN_TYPES, EQUIP, ID, defaultEquippedWeightOf, equippedWeightOf, inventoryParent, isActiveSlotItem, settings, weightOf} from "./model.mjs";
 import {inventory, warn} from "./actions.mjs";
 import {node} from "./view.mjs";
 import {capitalizeLightBulk, bulkEnabled, bulkLimits, bulkTotals, bulkValue, parseBulk, wholeBulk} from "./bulk.mjs";
@@ -58,14 +58,14 @@ export function installWeight() {
       const state = item.system?.equipStatus;
       if (state === EQUIP.stored || !physicalModels.some(model => item.system instanceof model)) continue;
       const placement = inventoryState.placements.get(item.id);
-      const equipped = placement?.kind === "slot" ? inventoryState.occupants.get(placement.slot)?.id === item.id
+      const equipped = placement?.kind === "slot" ? isActiveSlotItem(inventoryState, placement.slot, item.id)
         && (item.type !== "armor" || state === EQUIP.worn && !["main-hand", "off-hand"].includes(placement.slot) && !inventoryState.attachmentSlots.has(placement.slot))
         : item.type !== "armor" && state >= EQUIP.offHand;
       const base = weightOf(item);
       const host = placement?.kind === "combat-mount" && inventoryState.items.get(placement.parent);
       const wornAt = host && inventoryState.placements.get(host.id)?.slot;
       const weightless = adjustEquipped && wornAt && host.system.equipStatus === EQUIP.worn
-        && inventoryState.occupants.get(wornAt)?.id === host.id && settings(host).weightlessMounted;
+        && isActiveSlotItem(inventoryState, wornAt, host.id) && settings(host).weightlessMounted;
       const weight = weightless ? 0 : adjustEquipped && equipped ? equippedWeightOf(item) * Number(item.system.quantity) : base;
       let factor = 1;
       for (let parent = inventoryParent(inventoryState, item.id); parent && factor; parent = inventoryParent(inventoryState, parent.id)) {

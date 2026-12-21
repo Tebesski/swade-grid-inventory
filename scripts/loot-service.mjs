@@ -1,8 +1,8 @@
-import {ID, findSpace, inventoryParent, settings} from "./model.mjs";
+import {ID, LOOT_ROOT, findSpace, settings} from "./model.mjs";
 import {itemShape, turnItem} from "./item-shape.mjs";
 import {inventory, move, rotation} from "./actions.mjs";
 import {soundPath} from "./sounds.mjs";
-import {adjacentTokens, advanceSearch, isLootContainer, isLootToken, lootItems, overallSearch, searchProgress} from "./loot-model.mjs";
+import {adjacentTokens, advanceSearch, isLootContainer, isLootLocked, isLootToken, lootItemParent, lootItems, overallSearch, searchProgress} from "./loot-model.mjs";
 
 const channel = `module.${ID}`;
 const requests = new Map();
@@ -35,10 +35,13 @@ function scopeItems(user, token, container, state) {
     const item = state.items.get(container);
     if (!item || !isLootContainer(item)) throw new Error("This container is no longer available.");
     const visited = new Set();
-    for (let id = container; id; id = inventoryParent(state, id)?.id) {
+    for (let id = container; id; id = lootItemParent(state, id)) {
       if (visited.has(id)) throw new Error("Invalid container hierarchy.");
       visited.add(id);
-      const parent = inventoryParent(state, id)?.id;
+      const parent = lootItemParent(state, id);
+      if (!parent && state.rootStorage && state.placements.get(id)?.container !== LOOT_ROOT) {
+        throw new Error("This container is no longer available.");
+      }
       const saved = user.getFlag(ID, "lootProgress")?.[progressKey(token, parent)];
       if (!saved?.revealed?.includes(id)) throw new Error("Search the container before opening it.");
     }
@@ -54,6 +57,7 @@ function lootPlacement(state, candidate, preferredRotation) {
 function context(user, request, requireAdjacent = true) {
   const token = fromUuidSync(request.token);
   if (!user?.active || !token || (!isLootToken(token) && request.action !== "pause")) throw new Error("This token is no longer lootable.");
+  if (request.action !== "pause" && isLootLocked(token)) throw new Error("This loot is locked.");
   if (user.isGM) return {token, looter: request.looter ? fromUuidSync(request.looter) : null};
   const looter = fromUuidSync(request.looter ?? "");
   if ((requireAdjacent && token.hidden) || !looter || looter.actor?.type !== "character"
@@ -115,23 +119,25 @@ async function handle(user, request) {
   const searching = sessions.get(key);
   const remaining = progress.duration - progress.elapsed - (searching ? Date.now() - searching.started : 0);
   const revealed = new Set(progress.revealed);
-  const storage = state.grids.get(container);
+  const gridId = container ?? LOOT_ROOT;
+  const storage = state.grids.get(gridId);
   const grid = storage && !storage.list
     ? {width: storage.width, height: storage.height, pattern: storage.pattern, color: storage.color} : null;
   const soundRules = game.settings.get(ID, "soundRules");
   const soundDefaults = game.settings.get(ID, "soundDefault");
   return {
     name: container ? token.actor.items.get(container).name : token.name, actor: token.actor.uuid, container,
-    sounds: token.flags[ID].loot.sounds ?? token.actor.flags?.[ID]?.loot?.sounds ?? {},
+    sounds: token.flags?.[ID]?.loot?.sounds ?? token.actor.flags?.[ID]?.loot?.sounds ?? {},
     grid,
     items: items.map((item, index) => {
       const placement = state.placements.get(item.id);
       let footprint;
-      if (grid && placement?.kind === "grid" && placement.container === container) {
+      if (grid && placement?.kind === "grid" && placement.container === gridId) {
         const {width, height, runs} = itemShape(settings(item), placement.rotated);
         footprint = {x: placement.x, y: placement.y, width, height, rotated: turnItem(placement.rotated), ...(runs ? {runs} : {})};
       }
-      if (!revealed.has(item.id)) return {hidden: true, searching: item.id === progress.pending, row: index, footprint};
+      if (!revealed.has(item.id)) return {hidden: true, searching: item.id === progress.pending, row: index, footprint,
+        ...(footprint && {img: item.img, fillImage: !!settings(item).fillImage})};
       return {id: item.id, name: item.name, img: item.img, quantity: item.system.quantity ?? 1,
         revealSound: soundPath(item, "place", soundRules, soundDefaults),
         footprint, fillImage: !!settings(item).fillImage,

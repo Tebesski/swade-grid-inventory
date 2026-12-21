@@ -3,8 +3,9 @@ import test from "node:test";
 import {
   CONTAINER, DEFAULT_SLOTS, ID, MONEY, bestSlotPlacement, buildState, contentsWeight, equipStatus, equippedWeightOf, findSpace, isHudInventoryItem,
   canEquipInSlot, canRepositionInGrid, containerQuantities, fitListContents, fitsSlot, gridDrop, gridError, loadedWeight,
-  matchesInventoryQuery, planMove, repositionGridPair, swapPlacements
+  isActiveSlotItem, matchesInventoryQuery, planMove, repositionGridPair, slotItems, swapPlacements
 } from "../scripts/model.mjs";
+import {layeredArmorSources, layeredArmorStrength} from "../scripts/armor.mjs";
 import {packGrids} from "../scripts/board.mjs";
 import {cellKey, containerShape, displayedShape, serializeCells, shapeCells, traceCells} from "../scripts/container-shape.mjs";
 import {firstSlotPosition, placeLayoutEntry, slotCells} from "../scripts/slot-layout.mjs";
@@ -166,16 +167,40 @@ test("a failed grip leaves both existing hand placements intact", () => {
   assert.equal(buildState(items, DEFAULT_SLOTS).occupants.get("off-hand"), dagger);
 });
 
-test("worn armor blocks its SWADE coverage slots and stows conflicting armor", () => {
-  const helm = item("helm", "armor", {system: {locations: {head: true}}, placement: slot("head")});
-  const suit = item("suit", "armor", {system: {locations: {head: true, torso: true, arms: true}}});
+test("armor can layer over a body part without displacing an equipped piece", () => {
+  const helm = item("helm", "armor", {system: {armor: 3, minStr: "d6", locations: {head: true}}, placement: slot("head")});
+  const suit = item("suit", "armor", {system: {armor: 5, minStr: "d8", locations: {head: true, torso: true, arms: true}}});
   const items = [helm, suit, bag()];
   const changes = planMove(items, DEFAULT_SLOTS, suit, slot("torso"));
   const state = buildState(items, DEFAULT_SLOTS, changes);
   assert.equal(state.locks.get("head"), suit);
   assert.equal(state.locks.get("arms"), suit);
-  assert.deepEqual(state.placements.get("helm"), cell("bag"));
+  assert.deepEqual(state.placements.get("helm"), slot("head"));
+  assert.deepEqual(layeredArmorSources(state.armorCoverage.get("head")), {suit: 5, helm: 1});
+  assert.equal(layeredArmorSources(state.armorCoverage.get("torso")), null);
+  assert.equal(layeredArmorStrength(state, suit), "d10");
+  assert.equal(layeredArmorStrength(state, helm), "d6");
   assert.equal(equipStatus(suit, slot("main-hand")), 1);
+});
+
+test("two pieces in the same armor slot remain individually equipped and a third cannot replace them", () => {
+  const outer = item("outer", "armor", {system: {armor: 5, minStr: "d12+1", locations: {torso: true}}, placement: slot("torso")});
+  const inner = item("inner", "armor", {system: {armor: 4, locations: {torso: true}}});
+  outer.name = inner.name = "Armor";
+  const extra = item("extra", "armor", {system: {armor: 2, locations: {torso: true}}});
+  const items = [outer, inner, extra];
+  const changes = planMove(items, DEFAULT_SLOTS, inner, slot("torso"));
+  const layered = buildState(items, DEFAULT_SLOTS, changes);
+  assert.equal(changes.size, 1);
+  assert.deepEqual(new Set(slotItems(layered, "torso")), new Set([outer, inner]));
+  assert.ok(isActiveSlotItem(layered, "torso", outer.id) && isActiveSlotItem(layered, "torso", inner.id));
+  assert.equal(Object.values(layeredArmorSources(layered.armorCoverage.get("torso"))).reduce((sum, n) => sum + n, 0), 7);
+  assert.equal(layeredArmorStrength(layered, outer), "d12+2");
+  assert.equal(layeredArmorStrength(layered, inner), "");
+  assert.equal(swapPlacements(layered, DEFAULT_SLOTS, inner, outer), null);
+  assert.throws(() => planMove(items, DEFAULT_SLOTS, extra, slot("torso"), layered), /two layers/);
+  changes.set(inner.id, {kind: "loose"});
+  assert.equal(layeredArmorStrength(buildState(items, DEFAULT_SLOTS, changes), outer), "d12+1");
 });
 
 test("container filters, footprints, and stack weights affect fit", () => {

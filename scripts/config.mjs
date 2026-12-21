@@ -847,7 +847,7 @@ export async function createItem(actor, onAdded) {
    }
    const builder = setting?.openInventoryItemBuilder
    if (builder) return builder(actor)
-   const choices = [...BUILTIN_TYPES, CONTAINER]
+   const choices = [...BUILTIN_TYPES, CONTAINER].filter(type => CONFIG.Item.dataModels[type])
       .map((type) =>
          option(type, game.i18n.localize(CONFIG.Item.typeLabels[type] ?? type)),
       )
