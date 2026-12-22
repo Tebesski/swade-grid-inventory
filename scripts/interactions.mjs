@@ -7,7 +7,7 @@ import {
 import {belongsTo, canSplit, duplicateItem, equip, grip, move, previewSwap, remove, retrieve, rotate, rotation, splitStack, store, stow, toggleEquip, trySwap, warn} from "./actions.mjs";
 import {editItem} from "./config.mjs";
 import {DROP_TARGETS, activePickup, cellAt, installPickup} from "./drag.mjs";
-import {playSound} from "./sounds.mjs";
+import {playSound, preloadItemSounds} from "./sounds.mjs";
 import {openSlotPicker} from "./slot-picker.mjs";
 import {itemActions, promptUseCharge, rechargeItem, useAction, useCharge} from "./item-use.mjs";
 import {gridItemArtwork, node} from "./view.mjs";
@@ -68,7 +68,7 @@ function slotChoices(slot, actor, state) {
   return choices.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function itemChoices(item, actor, state, partyStorage, removeItem) {
+function itemChoices(item, actor, state, partyStorage, {removeItem, place}) {
   if (!item) return [];
   const entries = [];
   const placement = state.placements.get(item.id);
@@ -85,21 +85,16 @@ function itemChoices(item, actor, state, partyStorage, removeItem) {
   if (canSplit(item)) act("Split", "code-branch", () => splitStack(actor, item));
   act(game.i18n.localize("SIDEBAR.Duplicate"), "copy", () => duplicateItem(actor, item));
   if (!partyStorage && !isNaturalWeapon(item) && state.stored.has(item.id)) {
-    act(sbsI18n("swade-grid-inventory.UI.Retrieveitem_43b2c502ab"), "box-open", async () => {
-      if ((await retrieve(actor, item)).kind === "grid") void playSound(item, "place");
-    });
+    act(sbsI18n("swade-grid-inventory.UI.Retrieveitem_43b2c502ab"), "box-open", () =>
+      place(item, onPlanned => retrieve(actor, item, undefined, onPlanned)));
   } else if (!partyStorage && !isNaturalWeapon(item)) {
     act(sbsI18n("swade-grid-inventory.UI.Storeitem_66c4f37ff3"), "box-archive", () => store(actor, item));
-    if (placement?.kind !== "grid") act(sbsI18n("swade-grid-inventory.UI.Stowinfirstavailablespace_d765d2caf1"), "boxes-stacked", async () => {
-      await stow(actor, item);
-      void playSound(item, "place");
-    });
+    if (placement?.kind !== "grid") act(sbsI18n("swade-grid-inventory.UI.Stowinfirstavailablespace_d765d2caf1"), "boxes-stacked", () =>
+      place(item, onPlanned => stow(actor, item, undefined, onPlanned)));
   }
   if (placement?.kind === "slot" && HANDS.includes(placement.slot)) {
-    act(placement.twoHands ? sbsI18n("swade-grid-inventory.UI.Useonehand_f00f32b30d") : sbsI18n("swade-grid-inventory.UI.Usetwohands_beeba74b09"), "hands", async () => {
-      await grip(actor, item);
-      void playSound(item, "equip");
-    });
+    act(placement.twoHands ? sbsI18n("swade-grid-inventory.UI.Useonehand_f00f32b30d") : sbsI18n("swade-grid-inventory.UI.Usetwohands_beeba74b09"), "hands", () =>
+      place(item, onPlanned => grip(actor, item, onPlanned)));
   }
   const combat = game.modules.get("swade-better-combat")?.api;
   if (combat?.canUnloadMagazine?.(item))
@@ -202,12 +197,18 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   async function place(item, action, source = layout.querySelector(`[data-sgi-item="${CSS.escape(item.id)}"]`)) {
     if (source?.classList.contains("sgi-moving")) return;
     let clear;
+    let previewed = false;
+    const cue = target => {
+      if (target?.kind === "slot") void playSound(item, "equip");
+      if (target?.kind === "grid") void playSound(item, "place");
+    };
     try {
       const target = await action((target, changes) => {
         clear = previewChanges(layout.ownerDocument, changes ?? [{item, actor, target}]);
+        previewed = true;
+        cue(target);
       });
-      if (target?.kind === "slot") void playSound(item, "equip");
-      if (target?.kind === "grid") void playSound(item, "place");
+      if (!previewed) cue(target);
       return target;
     } catch (error) {
       clear?.();
@@ -256,7 +257,15 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     }
   }
   const drops = new AbortController();
-  const itemMenu = makeMenu(layout, "[data-sgi-item]", target => itemChoices(getItem(target), actor, state, partyStorage, removeItem), {
+  const preloadTile = event => {
+    const tile = getTile(event);
+    if (!tile || (event.relatedTarget?.nodeType && tile.contains(event.relatedTarget))
+      || doc.documentElement.classList.contains("sgi-pointer-grab")) return;
+    const item = getItem(tile);
+    if (item) preloadItemSounds(item);
+  };
+  for (const event of ["pointerover", "focusin"]) layout.addEventListener(event, preloadTile, {signal: drops.signal});
+  const itemMenu = makeMenu(layout, "[data-sgi-item]", target => itemChoices(getItem(target), actor, state, partyStorage, {removeItem, place}), {
     eventName: "contextmenu", relative: "cursor", cssClass: "sgi-item-menu"
   });
   layout.addEventListener("click", event => {

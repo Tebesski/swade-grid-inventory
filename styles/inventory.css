@@ -660,6 +660,16 @@
 }
 .sgi-loot-portrait[data-action]:hover { filter: brightness(.85); }
 .sgi-loot-editor-tools, .sgi-loot-settings fieldset { display: flex; gap: 6px; }
+.sgi-loot-editor-tools { flex-wrap: wrap; }
+.sgi-loot-templates .sgi-loot-template-row { display: flex; flex: 3; gap: 6px; min-width: 0; }
+.sgi-loot-templates .sgi-loot-template-row select { flex: 1; min-width: 0; }
+.sgi-loot-templates .sgi-loot-template-row .sgi-loot-template-apply {
+  flex: 0 0 auto;
+  min-height: var(--input-height);
+  padding-inline: 8px;
+  white-space: nowrap;
+}
+.sgi-loot-templates .form-footer { flex-wrap: wrap; }
 .application.sgi-loot-settings {
   max-width: calc(100vw - 16px);
   max-height: calc(100dvh - 16px);

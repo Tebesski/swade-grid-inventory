@@ -5,6 +5,7 @@ import {bindContainerPainter, containerPainter} from "./container-painter.mjs";
 import {CELL} from "./board.mjs";
 import {bindInventory} from "./interactions.mjs";
 import {lootItems, unplacedLootItems} from "./loot-model.mjs";
+import {openLootTemplates} from "./loot-templates.mjs";
 import {lootSoundFields, readLootSounds} from "./loot-ui.mjs";
 import {button, node, readInventoryScroll, renderGrid, renderItemList, restoreInventoryScroll} from "./view.mjs";
 import {a, t} from "./i18n.mjs";
@@ -50,6 +51,8 @@ export class LootActorSheet extends HandlebarsApplicationMixin(ActorSheetV2) {
     if (editable && !tools.childElementCount) {
       tools.append(button(doc, label("AddItem"), "plus", () => createItem(actor)),
         button(doc, label("Settings"), "gear", () => editLootActor(actor).catch(warn)));
+      if (game.user.isGM) tools.append(button(doc, t("swade-grid-inventory.LootTemplates.TemplateButton"),
+        "layer-group", () => openLootTemplates(actor)));
     }
     const layout = node(doc, "div", "sgi-layout sgi-loot-editor-inventory");
     if (grid.list) {
@@ -163,8 +166,8 @@ async function editLootActor(actor) {
       const enabled = form.elements.grid.checked;
       const shape = enabled ? painted() : grid;
       return {
-        loot: {...loot, locked: form.elements.locked.checked, blinking: form.elements.blinking.checked,
-          grid: {...grid, ...shape, enabled}, sounds: {...loot.sounds, ...readLootSounds(form)}},
+        loot: {locked: form.elements.locked.checked, blinking: form.elements.blinking.checked,
+          grid: {...grid, ...shape, enabled}, sounds: readLootSounds(form)},
         appearance: {
           displayName: Number(form.elements.displayName.value), alpha: form.elements.alpha.valueAsNumber,
           texture: {scaleX: form.elements.scale.valueAsNumber, scaleY: form.elements.scale.valueAsNumber}
@@ -173,16 +176,5 @@ async function editLootActor(actor) {
     }}],
     rejectClose: false
   });
-  if (!result) return;
-  if (actor.isToken) {
-    await saveLootConfiguration(actor, result.loot);
-    await token.update(result.appearance);
-    return;
-  }
-  await saveLootConfiguration(actor, result.loot, result.appearance);
-  for (const scene of game.scenes) {
-    const tokens = scene.tokens.filter(token => token.actorId === actor.id)
-      .map(token => ({_id: token.id, ...result.appearance}));
-    if (tokens.length) await scene.updateEmbeddedDocuments("Token", tokens);
-  }
+  if (result) await saveLootConfiguration(actor, result.loot, result.appearance);
 }

@@ -47,20 +47,40 @@ export function inventory(actor) {
   return cachedInventory(actor, slots, () => buildState(actor.items.contents, slots, new Map(), false, lootStorage(actor)));
 }
 
-export function saveLootConfiguration(actor, loot, prototypeToken) {
+export function saveLootConfiguration(actor, changes, appearance, portrait, templateSections) {
   return serialize(actor, async () => {
     const path = `flags.${ID}.loot`;
-    const changes = !foundry.utils.equals(actor.flags?.[ID]?.loot?.grid, loot.grid)
-      ? fitLootGrid(actor.items.contents, inventory(actor), lootStorage(actor, loot.grid)) : new Map();
-    const originals = [...changes.keys()].map(id => restorePlacement(actor.items.get(id)));
-    const updates = [...changes].map(([id, placement]) => ({_id: id, ...placementUpdate(actor.items.get(id), placement)}));
+    const previousGrid = actor.flags?.[ID]?.loot?.grid;
+    const placements = changes.grid && !foundry.utils.equals(previousGrid, changes.grid)
+      ? fitLootGrid(actor.items.contents, inventory(actor), lootStorage(actor, changes.grid)) : new Map();
+    const originals = [...placements.keys()].map(id => restorePlacement(actor.items.get(id)));
+    const updates = [...placements].map(([id, placement]) => ({_id: id, ...placementUpdate(actor.items.get(id), placement)}));
     await savePlacements(actor, updates);
     try {
-      await actor.update({[path]: loot, ...(prototypeToken && {prototypeToken})});
-      if (!foundry.utils.equals(actor.flags?.[ID]?.loot, loot)) throw new Error(sbsI18n("swade-grid-inventory.Loot.SaveFailed"));
+      const sections = Object.keys(changes);
+      const loot = foundry.utils.mergeObject(actor.flags?.[ID]?.loot ?? {}, changes, {inplace: false});
+      const data = Object.fromEntries(sections.map(section => [`${path}.${section}`, loot[section]]));
+      if (templateSections) data[`flags.${ID}.lootTemplateSections`] = templateSections;
+      if (portrait) data.img = portrait;
+      if (appearance && !actor.isToken) data.prototypeToken = appearance;
+      if (Object.keys(data).length) await actor.update(data);
+      if (sections.some(section => !foundry.utils.equals(actor.flags?.[ID]?.loot?.[section], loot[section]))
+        || (templateSections && !foundry.utils.equals(actor.flags?.[ID]?.lootTemplateSections, templateSections))) {
+        throw new Error(sbsI18n("swade-grid-inventory.Loot.SaveFailed"));
+      }
     } catch (error) {
       if (originals.length) await actor.updateEmbeddedDocuments("Item", originals, {sgiBulkValidated: true});
       throw error;
+    }
+    if (!appearance || actor.pack) return;
+    if (actor.isToken) {
+      await actor.token.update(appearance);
+      return;
+    }
+    for (const scene of game.scenes) {
+      const tokens = scene.tokens.filter(token => token.actorLink && token.actorId === actor.id)
+        .map(token => ({_id: token.id, ...appearance}));
+      if (tokens.length) await scene.updateEmbeddedDocuments("Token", tokens);
     }
   });
 }
@@ -594,12 +614,12 @@ export function retrieve(actor, item, preferredRotation, onPlanned) {
   }, {onPlanned});
 }
 
-export function grip(actor, item) {
+export function grip(actor, item, onPlanned) {
   return move(actor, item, (state, current) => {
     const placement = state.placements.get(current.id);
     if (placement?.kind !== "slot") throw new Error(sbsI18n("swade-grid-inventory.UI.Puttheiteminahand_4c4a28e49f"));
     return {...placement, twoHands: !placement.twoHands};
-  });
+  }, {onPlanned});
 }
 
 export function canSplit(item) {

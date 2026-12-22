@@ -18,6 +18,9 @@
                "verified": "6.0.4"
             }
          }
+      ],
+      "requires": [
+        {"id": "swade-sound-engine", "type": "module", "manifest": "https://github.com/Tebesski/swade-sound-engine/releases/latest/download/module.json", "compatibility": {"minimum": "1.0.2"}}
       ]
    },
    "esmodules": ["scripts/main.mjs"],

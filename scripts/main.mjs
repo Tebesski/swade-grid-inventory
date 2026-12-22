@@ -6,17 +6,18 @@ import {ContainerSheet, closeContainerTab, refreshContainerSheets, registerConta
 import {partyStorage} from "./party-storage.mjs";
 import {bulkEnabled, bulkTotals, bulkValue, formatBulk, weightToBulk} from "./bulk.mjs";
 import {buildState, CONTAINER, inventoryParent, isGear, isNaturalWeapon, matchesFlag, registerStorageType, settings} from "./model.mjs";
-import {playSound} from "./sounds.mjs";
+import {installInventoryAudio, playSound} from "./sounds.mjs";
 import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, placeNewLootItem, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
 import {renderNaturalWeapon} from "./natural-weapons.mjs";
 import {installHudInventory} from "./hud.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "./transfers.mjs";
-import {installLoot} from "./loot-ui.mjs";
+import {installLoot, registerLootSounds} from "./loot-ui.mjs";
 import {bindNpcContainerOpening, prepareNpcInventory, renderNpcInventorySettings} from "./npc-inventory.mjs";
 import {dropItemOnToken, handleTokenGearDrop, installTokenDrops} from "./token-drops.mjs";
 import {openSlotPicker} from "./slot-picker.mjs";
 import {installLayeredArmor, renderLayeredArmorStrength} from "./armor.mjs";
 import {LootActorSheet, registerLootActor} from "./loot-actor.mjs";
+import {registerLootTemplates} from "./loot-templates.mjs";
 
 Hooks.once("init", () => {
   if (game.system.id !== "swade") return;
@@ -24,6 +25,8 @@ Hooks.once("init", () => {
   registerWeight();
   registerContainers();
   registerLootActor();
+  registerLootTemplates();
+  registerLootSounds();
   game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker,
     containerStorage: Object.freeze({CONTAINER, buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
       bulkEnabled, formatBulk, weightToBulk,
@@ -42,6 +45,7 @@ Hooks.once("setup", () => {
 
 Hooks.once("ready", () => {
   if (game.system.id !== "swade") return;
+  installInventoryAudio();
   installHudInventory();
   skipNativeGearRows();
   installLoot();

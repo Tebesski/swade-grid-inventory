@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {CONTAINER, ID, LOOT, LOOT_ROOT, buildState, findSpace, fitLootGrid, gridError, lootStorage} from "../scripts/model.mjs";
-import {adjacentTokens, isLootToken, lootItems, overallSearch, searchProgress, advanceSearch, unplacedLootItems} from "../scripts/loot-model.mjs";
+import {adjacentTokens, isLootToken, lootAudio, lootItems, overallSearch, searchProgress, advanceSearch, unplacedLootItems} from "../scripts/loot-model.mjs";
 import {installLootService} from "../scripts/loot-service.mjs";
 
 test("loot adjacency covers occupied token squares, larger tokens, elevations and gridless reach", () => {
@@ -36,6 +36,16 @@ test("loot rows exclude natural weapons and preserve per-item partial search pro
   assert.equal(isLootToken({actor: {type: "npc"}, flags: {[ID]: {loot: {enabled: true}}}}), true);
   assert.equal(searchProgress(items, {}, () => 0).duration, 650);
   assert.equal(searchProgress(items, {}, () => 1).duration, 1800);
+});
+
+test("loot sounds use world defaults per cue on Loot actors and lootable NPCs", () => {
+  const defaults = {open: "generic-open.ogg", close: "generic-close.ogg", search: "generic-loop*.ogg"};
+  const loot = {actor: {type: LOOT, flags: {[ID]: {loot: {sounds: {open: "chest.ogg", close: "", search: " "}}}}}};
+  assert.deepEqual(lootAudio(loot, defaults), {...defaults, open: "chest.ogg"});
+  const npc = {actor: {type: "npc"}, flags: {[ID]: {loot: {enabled: true, sounds: {close: "corpse.ogg"}}}}};
+  assert.equal(isLootToken(npc), true);
+  assert.deepEqual(lootAudio(npc, defaults), {...defaults, close: "corpse.ogg"});
+  assert.deepEqual(lootAudio({actor: {type: "npc"}}, defaults), defaults);
 });
 
 test("overall search advances within an item and retains completed work after loot is removed", () => {
@@ -165,7 +175,8 @@ test("GM loot service resumes individual searches, validates access, and transfe
   const hooks = new Map();
   globalThis.Hooks = {on(event, callback) { hooks.set(event, callback); }};
   globalThis.fromUuidSync = uuid => docs.get(uuid);
-  const soundSettings = {soundRules: [], soundDefault: {drag: "pickup.ogg", place: "reveal.ogg"}};
+  const soundSettings = {soundRules: [], soundDefault: {drag: "pickup.ogg", place: "reveal.ogg"},
+    lootSoundDefaults: {open: "default-open.ogg", close: "default-close.ogg", search: "default-loop.ogg"}};
   globalThis.game = {user: gm, users, settings: {get: (_scope, key) => soundSettings[key] ?? false},
     socket: {on(channel, callback) { listener = callback; }, emit(channel, message) {
       if (message.kind === "response") {
@@ -197,6 +208,7 @@ test("GM loot service resumes individual searches, validates access, and transfe
   try {
     installLootService();
     const initial = await send(alice, "open");
+    assert.deepEqual(initial.sounds, {open: "default-open.ogg", close: "default-close.ogg", search: "loop.ogg"});
     assert.equal(initial.items.length, 2);
     assert.ok(initial.items.every(item => item.hidden && !item.id && !item.name));
     now += 400;

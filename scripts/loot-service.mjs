@@ -2,7 +2,7 @@ import {ID, LOOT_ROOT, findSpace, settings} from "./model.mjs";
 import {itemShape, turnItem} from "./item-shape.mjs";
 import {inventory, move, rotation} from "./actions.mjs";
 import {soundPath} from "./sounds.mjs";
-import {adjacentTokens, advanceSearch, isLootContainer, isLootLocked, isLootToken, lootItemParent, lootItems, overallSearch, searchProgress} from "./loot-model.mjs";
+import {adjacentTokens, advanceSearch, isLootContainer, isLootLocked, isLootToken, lootAudio, lootItemParent, lootItems, overallSearch, searchProgress} from "./loot-model.mjs";
 
 const channel = `module.${ID}`;
 const requests = new Map();
@@ -127,7 +127,7 @@ async function handle(user, request) {
   const soundDefaults = game.settings.get(ID, "soundDefault");
   return {
     name: container ? token.actor.items.get(container).name : token.name, actor: token.actor.uuid, container,
-    sounds: token.flags?.[ID]?.loot?.sounds ?? token.actor.flags?.[ID]?.loot?.sounds ?? {},
+    sounds: lootAudio(token),
     grid,
     items: items.map((item, index) => {
       const placement = state.placements.get(item.id);

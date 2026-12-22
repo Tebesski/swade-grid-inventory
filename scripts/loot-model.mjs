@@ -3,6 +3,8 @@ import {CONTAINER, ID, LOOT, LOOT_ROOT, baseSlots, buildState, inventoryParent, 
 export const SEARCH_MS = 1000;
 export const MIN_SEARCH_MS = 650;
 export const MAX_SEARCH_MS = 1800;
+export const LOOT_SOUND_DEFAULTS = "lootSoundDefaults";
+export const LOOT_SOUND_EVENTS = ["open", "close", "search"];
 const lootScopes = new WeakMap();
 
 export function isLootContainer(item) {
@@ -41,6 +43,14 @@ export function isLootToken(token) {
 
 export function isLootLocked(token) {
   return token?.actor?.type === LOOT && token.actor.flags?.[ID]?.loot?.locked === true;
+}
+
+export function lootAudio(token, defaults = globalThis.game?.settings?.get?.(ID, LOOT_SOUND_DEFAULTS)) {
+  const individual = token.flags?.[ID]?.loot?.sounds;
+  const actor = token.actor?.flags?.[ID]?.loot?.sounds;
+  return Object.fromEntries(LOOT_SOUND_EVENTS.map(event => [event,
+    [individual?.[event], actor?.[event], defaults?.[event]].find(path => typeof path === "string" && path.trim())?.trim() ?? ""
+  ]));
 }
 
 export function adjacentTokens(source, target) {

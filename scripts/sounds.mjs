@@ -1,7 +1,19 @@
 import {EVENTS, ID, matchesFlag, settings} from "./model.mjs";
 
 const wildcardFiles = new Map();
+const bufferLoads = new Map();
+const failedLoads = new Map();
+const pendingCues = new Map();
+const preloadQueue = new Map();
+const warming = new Set();
 const extensions = [".ogg", ".mp3", ".wav", ".flac", ".webm", ".m4a", ".aac", ".opus"];
+const cueLifetime = 700;
+const loadTimeout = 12000;
+let preloading = 0;
+
+const soundsEnabled = () => game.settings.get(ID, "soundsEnabled");
+const soundEngine = () => game.modules?.get("swade-sound-engine")?.api;
+const choose = files => files[Math.floor(Math.random() * files.length)];
 
 // Older worlds saved one path for all three actions.
 export const normalizeSoundDefaults = value => typeof value === "string"
@@ -27,40 +39,174 @@ export function soundPath(item, event, rules = [], defaults) {
 }
 
 export async function playSound(item, event) {
-  if (!game.settings.get(ID, "soundsEnabled")) return;
+  if (!soundsEnabled()) return;
   const path = soundPath(item, event, game.settings.get(ID, "soundRules"), game.settings.get(ID, "soundDefault"));
   if (!path) return;
+  const known = settings(item).soundMatches?.[event];
+  return playFileSound(path, {files: known?.path === path ? known?.files : undefined});
+}
+
+export async function playFileSound(path, {loop = false, signal, files} = {}) {
+  if (typeof path !== "string" || !path || !soundsEnabled() || signal?.aborted) return;
+  const cues = soundEngine();
+  if (cues?.play) {
+    try {
+      return await cues.play(path, {loop, signal, files, coalesce: !loop, enabled: soundsEnabled});
+    } catch (error) {
+      console.warn(`${ID} | Could not play ${path}`, error);
+      return;
+    }
+  }
+  const timeout = AbortSignal.timeout(loop ? loadTimeout : cueLifetime);
+  const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const deadline = performance.now() + (loop ? loadTimeout : cueLifetime);
+  let src, ticket;
   try {
-    const known = settings(item).soundMatches?.[event];
-    const src = path.includes("*") ? await randomSource(path, known?.path === path ? known.files : undefined) : path;
-    if (src) await foundry.audio.AudioHelper.play({src, channel: "interface"});
+    const audio = game.audio;
+    if (path.includes("*")) {
+      const matches = await untilAbort(sources(path, files), lifetime);
+      if (!matches?.length) return;
+      src = choose(matches);
+      // Start loading a new variant while a ready variation can play immediately.
+      if (!audio.buffers.has(src)) {
+        const ready = choose(matches.filter(file => audio.buffers.has(file)));
+        if (ready) {
+          preloadSounds([src]);
+          src = ready;
+        }
+      }
+    } else src = path;
+    if (!loop && !audio.buffers.has(src)) {
+      ticket = Symbol();
+      pendingCues.set(src, ticket);
+    }
+    await untilAbort(loadBuffer(src), lifetime);
+    const context = audio.interface;
+    if (context && context.state !== "running" && globalThis.navigator?.userActivation?.isActive && !lifetime.aborted) {
+      await untilAbort(context.resume(), lifetime);
+    }
+    if (lifetime.aborted || performance.now() >= deadline || !soundsEnabled() || context?.state !== "running"
+      || !audio.buffers.has(src) || (ticket && pendingCues.get(src) !== ticket)) return;
+
+    const sound = new foundry.audio.Sound(src, {context});
+    await sound.load();
+    if (lifetime.aborted || performance.now() >= deadline || context.state !== "running" || !sound.loaded
+      || (ticket && pendingCues.get(src) !== ticket)) return;
+    await sound.play({loop});
+    if (signal?.aborted) {
+      await sound.stop();
+      return;
+    }
+    return sound;
   } catch (error) {
-    console.warn(`${ID} | Could not play ${path}`, error);
+    if (!lifetime.aborted) console.warn(`${ID} | Could not play ${path}`, error);
+  } finally {
+    if (ticket && pendingCues.get(src) === ticket) pendingCues.delete(src);
   }
 }
 
-export async function playFileSound(path, loop = false) {
-  if (!path || !game.settings.get(ID, "soundsEnabled")) return;
+async function untilAbort(promise, signal) {
+  let cancel;
   try {
-    const src = path.includes("*") ? await randomSource(path) : path;
-    if (src) return await foundry.audio.AudioHelper.play({src, loop, channel: "interface"});
-  } catch (error) {
-    console.warn(`${ID} | Could not play ${path}`, error);
+    return await Promise.race([promise, new Promise(resolve => {
+      cancel = () => resolve(undefined);
+      if (signal.aborted) cancel();
+      else signal.addEventListener("abort", cancel, {once: true});
+    })]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
   }
 }
 
-async function randomSource(path, knownFiles) {
-  if (Array.isArray(knownFiles) && knownFiles.length) return knownFiles[Math.floor(Math.random() * knownFiles.length)];
-  if (!wildcardFiles.has(path)) {
-    const files = CONFIG.ux.FilePicker.browse("data", path, {wildcard: true, extensions})
-      .then(result => result.files)
-      .catch(error => {
-        wildcardFiles.delete(path);
-        throw error;
-      });
-    wildcardFiles.set(path, files);
+function sources(path, known) {
+  if (Array.isArray(known) && known.length) return known;
+  const cached = wildcardFiles.get(path);
+  if (cached && cached.expires > Date.now()) return cached.files;
+  const picker = CONFIG.ux.FilePicker;
+  const forge = globalThis.ForgeVTT;
+  const source = forge?.ASSETS_LIBRARY_URL_PREFIX && path.startsWith(forge.ASSETS_LIBRARY_URL_PREFIX) ? "forgevtt" : "data";
+  const request = {expires: Infinity};
+  request.files = untilAbort(picker.browse(source, path, {wildcard: true, extensions}), AbortSignal.timeout(loadTimeout))
+    .then(result => result?.files ?? []).finally(() => { request.expires = Date.now() + 30000; });
+  wildcardFiles.set(path, request);
+  return request.files;
+}
+
+async function loadBuffer(src) {
+  const audio = game.audio;
+  if (audio.buffers.has(src) || (failedLoads.get(src) ?? 0) > Date.now()) return;
+  failedLoads.delete(src);
+  if (!bufferLoads.has(src)) {
+    // Fetch short effects once. Foundry can then play them from its buffer cache
+    // without requesting a separate media stream just to read its metadata.
+    const loading = (async () => {
+      const response = await fetch(src, {signal: AbortSignal.timeout(loadTimeout)});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.arrayBuffer();
+      if (audio.locked) await audio.unlock;
+      const buffer = await audio.interface.decodeAudioData(data);
+      audio.buffers.setBuffer(src, buffer);
+    })().catch(error => {
+      failedLoads.set(src, Date.now() + 5000);
+      throw error;
+    }).finally(() => bufferLoads.delete(src));
+    bufferLoads.set(src, loading);
   }
-  const files = await wildcardFiles.get(path);
-  if (!files.length) wildcardFiles.delete(path);
-  return files[Math.floor(Math.random() * files.length)];
+  return bufferLoads.get(src);
+}
+
+function drainPreloads() {
+  while (preloadQueue.size && soundsEnabled() && preloading < 3) {
+    const [path, known] = preloadQueue.entries().next().value;
+    preloadQueue.delete(path);
+    warming.add(path);
+    preloading++;
+    void (async () => {
+      const files = path.includes("*") ? await sources(path, known) : [path];
+      for (const src of files.slice(0, 4)) await loadBuffer(src).catch(() => {});
+    })().catch(() => {}).finally(() => {
+      warming.delete(path);
+      preloading--;
+      drainPreloads();
+    });
+  }
+}
+
+export function preloadSounds(paths) {
+  if (!soundsEnabled()) return;
+  const cues = soundEngine();
+  if (cues?.preload) return cues.preload(paths);
+  for (const path of paths) queuePreload(path);
+  drainPreloads();
+}
+
+function queuePreload(value) {
+  const source = typeof value === "string" ? value : value?.path;
+  const path = typeof source === "string" ? source.trim() : "";
+  if (path && preloadQueue.size < 24 && !warming.has(path) && !bufferLoads.has(path) && !game.audio.buffers.has(path)) {
+    preloadQueue.set(path, value?.files);
+  }
+}
+
+export function preloadItemSounds(item) {
+  if (!soundsEnabled()) return;
+  const {sounds, soundMatches} = settings(item);
+  preloadSounds(Object.entries(sounds ?? {}).map(([event, path]) => {
+    const known = soundMatches?.[event];
+    return {path, files: known?.path === path ? known?.files : undefined};
+  }));
+}
+
+export function preloadInventorySounds() {
+  const defaults = normalizeSoundDefaults(game.settings.get(ID, "soundDefault"));
+  const rules = game.settings.get(ID, "soundRules");
+  preloadSounds([...EVENTS.map(event => defaults[event]), ...rules.flatMap(rule => EVENTS.map(event => rule[event]))]);
+}
+
+export function installInventoryAudio() {
+  if (!soundEngine()?.play) for (const event of ["pointerdown", "pointerup", "keydown"]) document.addEventListener(event, gesture => {
+    const context = game.audio.interface;
+    if (gesture.isTrusted && context?.state === "suspended") void context.resume().catch(() => {});
+  }, {capture: true});
+  preloadInventorySounds();
 }

@@ -6,8 +6,8 @@ import {CELL} from "./board.mjs";
 import {displayedShape} from "./container-shape.mjs";
 import {clipItemShape, renderItemRotation} from "./item-shape.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
-import {playFileSound} from "./sounds.mjs";
-import {adjacentTokens, isLootLocked, isLootToken} from "./loot-model.mjs";
+import {playFileSound, preloadSounds} from "./sounds.mjs";
+import {adjacentTokens, isLootLocked, isLootToken, lootAudio, LOOT_SOUND_DEFAULTS, LOOT_SOUND_EVENTS} from "./loot-model.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
 
 const windows = new Map();
@@ -88,6 +88,7 @@ export function playerLooter(token) {
 
 class LootWindow extends ApplicationV2 {
   #placeNearToken = true;
+  #audio = new AbortController();
 
   static DEFAULT_OPTIONS = {
     classes: ["swade", "sgi-loot-window", "sbs-standard-swade-sheet"],
@@ -115,7 +116,7 @@ class LootWindow extends ApplicationV2 {
       return;
     }
     this.token.object?.renderFlags.set({refreshState: true});
-    void playFileSound(this.data.sounds.open);
+    void playFileSound(this.data.sounds.open, {signal: this.#audio.signal});
     this.schedule();
   }
 
@@ -126,6 +127,7 @@ class LootWindow extends ApplicationV2 {
   async updateSearch(action, item, options) {
     this.data = await this.request(action, item, options);
     this.searchDeadline = performance.now() + this.data.remaining;
+    if (!this.closed && action === "open") preloadLootAudio(this.data.sounds);
   }
 
   async _renderHTML() {
@@ -284,7 +286,7 @@ class LootWindow extends ApplicationV2 {
 
   _onRender(context, options) {
     super._onRender(context, options);
-    for (const path of this.revealSounds ?? []) void playFileSound(path);
+    for (const path of this.revealSounds ?? []) void playFileSound(path, {signal: this.#audio.signal});
     this.revealSounds = [];
     if (game.user.isGM && !this.element.querySelector(".sgi-loot-actor")) {
       const header = this.element.querySelector(".window-header");
@@ -339,17 +341,29 @@ class LootWindow extends ApplicationV2 {
       this.stopLoop();
       return;
     }
-    if (!this.loopPromise) this.loopPromise = playFileSound(this.data.sounds.search, true).then(sound => {
-      if (this.closed || !this.data.pending) void sound?.stop();
-      return sound;
-    });
+    const path = this.data.sounds.search;
+    if (path !== this.loop?.path) {
+      this.stopLoop();
+      if (path) {
+        const controller = new AbortController();
+        const loop = {path, controller};
+        this.loop = loop;
+        loop.playback = playFileSound(path, {loop: true, signal: controller.signal}).then(sound => {
+          if (!sound && this.loop === loop) this.loop = null;
+          return sound;
+        });
+      }
+    }
     this.timer = setTimeout(() => void this.step().catch(error => this.fail(error)),
       Math.max(10, this.searchDeadline - performance.now()));
   }
 
   stopLoop() {
-    void this.loopPromise?.then(sound => sound?.stop());
-    this.loopPromise = null;
+    const loop = this.loop;
+    if (!loop) return;
+    this.loop = null;
+    loop.controller.abort();
+    void loop.playback.then(sound => sound?.stop()).catch(console.warn);
   }
 
   async step() {
@@ -398,6 +412,7 @@ class LootWindow extends ApplicationV2 {
 
   _onClose(options) {
     this.closed = true;
+    this.#audio.abort();
     clearTimeout(this.timer);
     clearTimeout(this.refreshTimer);
     this.stopLoop();
@@ -407,6 +422,10 @@ class LootWindow extends ApplicationV2 {
     void playFileSound(this.data?.sounds.close);
     return super._onClose(options);
   }
+}
+
+function preloadLootAudio({open, search, close}) {
+  preloadSounds([open, search, close]);
 }
 
 export async function openLoot(token, container = null, character = null) {
@@ -422,6 +441,7 @@ export async function openLoot(token, container = null, character = null) {
   }
   const looter = character ?? playerLooter(token);
   if (!game.user.isGM && !looter) throw new Error("Move your character next to the loot token to search it.");
+  preloadLootAudio(lootAudio(token));
   const app = new LootWindow(token, looter, container);
   windows.set(key, app);
   try {
@@ -433,16 +453,36 @@ export async function openLoot(token, container = null, character = null) {
   }
 }
 
-const lootSounds = [["open", "OpenSound"], ["close", "CloseSound"], ["search", "SearchSound"]];
+const lootSoundLabels = {open: "OpenSound", close: "CloseSound", search: "SearchSound"};
 
 export function lootSoundFields(sounds = {}) {
   const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
-  return lootSounds.map(([key, label]) =>
-    `<div class="form-group"><label for="sgi-loot-sound-${key}">${t(`swade-grid-inventory.Loot.${label}`)}</label><div class="form-fields"><file-picker id="sgi-loot-sound-${key}" name="${key}" type="audio" value="${escape(sounds[key])}"></file-picker></div></div>`).join("");
+  return LOOT_SOUND_EVENTS.map(key =>
+    `<div class="form-group"><label for="sgi-loot-sound-${key}">${t(`swade-grid-inventory.Loot.${lootSoundLabels[key]}`)}</label><div class="form-fields"><file-picker id="sgi-loot-sound-${key}" name="${key}" type="audio" value="${escape(sounds[key])}"></file-picker></div></div>`).join("");
 }
 
 export function readLootSounds(form) {
-  return Object.fromEntries(lootSounds.map(([key]) => [key, form.querySelector(`file-picker[name="${key}"]`).value.trim()]));
+  return Object.fromEntries(LOOT_SOUND_EVENTS.map(key => [key, form.querySelector(`file-picker[name="${key}"]`).value.trim()]));
+}
+
+export function registerLootSounds() {
+  const title = t("swade-grid-inventory.Loot.DefaultSounds");
+  class LootSoundDefaults extends ApplicationV2 {
+    async render() {
+      await DialogV2.wait({
+        classes: ["sbs-standard-swade-sheet"], window: {title}, position: {width: 420},
+        content: lootSoundFields(game.settings.get(ID, LOOT_SOUND_DEFAULTS)),
+        buttons: [{action: "save", label: t("swade-grid-inventory.Loot.Save"), default: true,
+          callback: (_event, {form}) => game.settings.set(ID, LOOT_SOUND_DEFAULTS, readLootSounds(form)).catch(warn)}],
+        rejectClose: false
+      });
+      return this;
+    }
+  }
+  game.settings.register(ID, LOOT_SOUND_DEFAULTS, {scope: "world", config: false, type: Object, default: {},
+    onChange: sounds => { if (game.ready) preloadLootAudio(sounds); }});
+  game.settings.registerMenu(ID, "editLootSoundDefaults", {name: title, label: t("swade-grid-inventory.Loot.ConfigureSounds"),
+    hint: t("swade-grid-inventory.Loot.DefaultSoundsHint"), type: LootSoundDefaults, icon: "fa-solid fa-volume-high", restricted: true});
 }
 
 export async function editTokenInventory(token) {
@@ -514,6 +554,13 @@ export function renderLootHUD(app, root) {
 
 export function installLoot() {
   installLootService();
+  preloadLootAudio(game.settings.get(ID, LOOT_SOUND_DEFAULTS) ?? {});
+  Hooks.on("hoverToken", (object, hovering) => {
+    const token = object.document;
+    if (hovering && isLootToken(token) && !isLootLocked(token) && (game.user.isGM || playerLooter(token))) {
+      preloadLootAudio(lootAudio(token));
+    }
+  });
   const prototype = CONFIG.Token.objectClass.prototype;
   const animate = prototype.animate;
   prototype.animate = function (to, options) {

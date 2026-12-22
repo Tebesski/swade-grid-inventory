@@ -18,7 +18,7 @@ import { bindContainerPainter, containerPainter } from "./container-painter.mjs"
 import { bindItemShapeEditor, itemShapeEditor } from "./item-shape-editor.mjs"
 import { containerShape } from "./container-shape.mjs"
 import {bulkCapacity, capitalizeLightBulk, bulkEnabled, bulkReductionMode, bulkValue, parseBulk} from "./bulk.mjs"
-import { normalizeSoundDefaults } from "./sounds.mjs"
+import { normalizeSoundDefaults, preloadInventorySounds } from "./sounds.mjs"
 import {
    bindSlotDesigner,
    collectSlotGroups,
@@ -931,6 +931,7 @@ class DefaultPaperDoll extends ApplicationV2 {
 }
 
 export function registerSettings() {
+   const refreshAudio = () => { if (game.ready) preloadInventorySounds() }
    game.settings.register(ID, PAPER_DOLL_DEFAULT, {
       scope: "world", config: false, type: Object, default: {}, onChange: refreshDefaultPaperDoll,
    })
@@ -943,13 +944,14 @@ export function registerSettings() {
       restricted: true,
    })
    game.settings.register(ID, "soundDefault", {
-      scope: "world", config: false, type: normalizeSoundDefaults, default: {},
+      scope: "world", config: false, type: normalizeSoundDefaults, default: {}, onChange: refreshAudio,
    })
    game.settings.register(ID, "soundRules", {
       scope: "world",
       config: false,
       type: Array,
       default: [],
+      onChange: refreshAudio,
    })
    game.settings.register(ID, "soundsEnabled", {
       name: sbsI18n("swade-grid-inventory.UI.Inventorysounds_9f3a6c1a31"),
@@ -960,6 +962,7 @@ export function registerSettings() {
       config: true,
       type: Boolean,
       default: true,
+      onChange: refreshAudio,
    })
    game.settings.registerMenu(ID, "editSounds", {
       name: sbsI18n(
