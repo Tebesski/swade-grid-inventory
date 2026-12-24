@@ -45,6 +45,12 @@ export function isLootLocked(token) {
   return token?.actor?.type === LOOT && token.actor.flags?.[ID]?.loot?.locked === true;
 }
 
+export function lootImageOverride(token, opened) {
+  if (token?.actor?.type !== LOOT) return undefined;
+  const images = token.actor.flags?.[ID]?.loot?.images;
+  return isLootLocked(token) ? images?.locked : opened ? images?.opened : undefined;
+}
+
 export function lootAudio(token, defaults = globalThis.game?.settings?.get?.(ID, LOOT_SOUND_DEFAULTS)) {
   const individual = token.flags?.[ID]?.loot?.sounds;
   const actor = token.actor?.flags?.[ID]?.loot?.sounds;

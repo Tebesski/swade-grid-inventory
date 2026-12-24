@@ -3,6 +3,7 @@ import test from "node:test";
 import {CONTAINER, ID, LOOT, LOOT_ROOT, buildState, findSpace, fitLootGrid, gridError, lootStorage} from "../scripts/model.mjs";
 import {adjacentTokens, isLootToken, lootAudio, lootItems, overallSearch, searchProgress, advanceSearch, unplacedLootItems} from "../scripts/loot-model.mjs";
 import {installLootService} from "../scripts/loot-service.mjs";
+import {installLootArtwork, setLootWindowArtwork} from "../scripts/loot-artwork.mjs";
 
 test("loot adjacency covers occupied token squares, larger tokens, elevations and gridless reach", () => {
   const scene = {uuid: "Scene.test", grid: {size: 100, distance: 5, type: 1}};
@@ -46,6 +47,69 @@ test("loot sounds use world defaults per cue on Loot actors and lootable NPCs", 
   assert.equal(isLootToken(npc), true);
   assert.deepEqual(lootAudio(npc, defaults), {...defaults, close: "corpse.ogg"});
   assert.deepEqual(lootAudio({actor: {type: "npc"}}, defaults), defaults);
+});
+
+test("Loot token artwork follows local and remote windows, with lock taking priority", async () => {
+  const original = {game: globalThis.game, canvas: globalThis.canvas, Hooks: globalThis.Hooks, foundry: globalThis.foundry};
+  const hooks = new Map();
+  const messages = [];
+  const users = new Map([["player", {id: "player", active: true}]]);
+  const loot = {images: {opened: "open.webp", locked: "locked.webp"}};
+  const actor = {type: LOOT, flags: {[ID]: {loot}}};
+  const document = {actor, uuid: "Scene.test.Token.loot", texture: {src: "closed.webp"}};
+  const token = {actor, document, texture: "closed.webp", mesh: {texture: "closed.webp"}, renderFlags: {set() {}}};
+  document.object = token;
+  let receive;
+  let finishOpen;
+  globalThis.game = {user: {id: "gm"}, users, socket: {
+    on(_channel, listener) { receive = listener; }, emit(_channel, message) { messages.push(message); }
+  }};
+  globalThis.Hooks = {on: (hook, callback) => hooks.set(hook, callback)};
+  globalThis.canvas = {ready: true, tokens: {placeables: [token]}};
+  globalThis.foundry = {canvas: {async loadTexture(path) {
+    return path === "open.webp" ? new Promise(resolve => { finishOpen = () => resolve(path); }) : path;
+  }}};
+  const root = {}, nested = {};
+  const settled = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    installLootArtwork();
+    assert.equal(messages.at(-1).kind, "lootArtworkQuery");
+    setLootWindowArtwork(document, root, true);
+    assert.deepEqual(messages.at(-1).tokens, [document.uuid]);
+    loot.locked = true;
+    hooks.get("updateToken")(document);
+    finishOpen();
+    await settled();
+    assert.equal(token.mesh.texture, "locked.webp");
+    loot.locked = false;
+    hooks.get("updateToken")(document);
+    finishOpen();
+    await settled();
+    assert.equal(token.mesh.texture, "open.webp");
+
+    setLootWindowArtwork(document, nested, true);
+    setLootWindowArtwork(document, root, false);
+    assert.equal(token.mesh.texture, "open.webp");
+    receive({kind: "lootArtworkPresence", user: "player", tokens: [document.uuid]});
+    setLootWindowArtwork(document, nested, false);
+    assert.deepEqual(messages.at(-1).tokens, []);
+    assert.equal(token.mesh.texture, "open.webp");
+    token.mesh.texture = "closed.webp";
+    hooks.get("drawToken")(token);
+    finishOpen();
+    await settled();
+    assert.equal(token.mesh.texture, "open.webp");
+    hooks.get("userConnected")(users.get("player"), false);
+    assert.equal(token.mesh.texture, "closed.webp");
+    assert.equal(document.texture.src, "closed.webp");
+
+    delete loot.images.locked;
+    loot.locked = true;
+    hooks.get("updateToken")(document);
+    assert.equal(token.mesh.texture, "closed.webp");
+  } finally {
+    Object.assign(globalThis, original);
+  }
 });
 
 test("overall search advances within an item and retains completed work after loot is removed", () => {

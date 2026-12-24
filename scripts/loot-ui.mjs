@@ -8,6 +8,7 @@ import {clipItemShape, renderItemRotation} from "./item-shape.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {playFileSound, preloadSounds} from "./sounds.mjs";
 import {adjacentTokens, isLootLocked, isLootToken, lootAudio, LOOT_SOUND_DEFAULTS, LOOT_SOUND_EVENTS} from "./loot-model.mjs";
+import {installLootArtwork, refreshLootArtwork, setLootWindowArtwork} from "./loot-artwork.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
 
 const windows = new Map();
@@ -111,10 +112,12 @@ class LootWindow extends ApplicationV2 {
     this.revealed = new Set(this.data.items.filter(item => !item.hidden).map(item => item.id));
     if (this.closed || isLootLocked(this.token)) return;
     await this.render({force: true});
+    if (this.closed) return;
     if (isLootLocked(this.token)) {
       await this.close();
       return;
     }
+    setLootWindowArtwork(this.token, this, true);
     this.token.object?.renderFlags.set({refreshState: true});
     void playFileSound(this.data.sounds.open, {signal: this.#audio.signal});
     this.schedule();
@@ -417,6 +420,7 @@ class LootWindow extends ApplicationV2 {
     clearTimeout(this.refreshTimer);
     this.stopLoop();
     windows.delete(`${this.token.uuid}:${this.container ?? ""}`);
+    setLootWindowArtwork(this.token, this, false);
     this.token.object?.renderFlags.set({refreshState: true});
     void this.request("pause").catch(() => {});
     void playFileSound(this.data?.sounds.close);
@@ -466,23 +470,8 @@ export function readLootSounds(form) {
 }
 
 export function registerLootSounds() {
-  const title = t("swade-grid-inventory.Loot.DefaultSounds");
-  class LootSoundDefaults extends ApplicationV2 {
-    async render() {
-      await DialogV2.wait({
-        classes: ["sbs-standard-swade-sheet"], window: {title}, position: {width: 420},
-        content: lootSoundFields(game.settings.get(ID, LOOT_SOUND_DEFAULTS)),
-        buttons: [{action: "save", label: t("swade-grid-inventory.Loot.Save"), default: true,
-          callback: (_event, {form}) => game.settings.set(ID, LOOT_SOUND_DEFAULTS, readLootSounds(form)).catch(warn)}],
-        rejectClose: false
-      });
-      return this;
-    }
-  }
   game.settings.register(ID, LOOT_SOUND_DEFAULTS, {scope: "world", config: false, type: Object, default: {},
     onChange: sounds => { if (game.ready) preloadLootAudio(sounds); }});
-  game.settings.registerMenu(ID, "editLootSoundDefaults", {name: title, label: t("swade-grid-inventory.Loot.ConfigureSounds"),
-    hint: t("swade-grid-inventory.Loot.DefaultSoundsHint"), type: LootSoundDefaults, icon: "fa-solid fa-volume-high", restricted: true});
 }
 
 export async function editTokenInventory(token) {
@@ -554,6 +543,7 @@ export function renderLootHUD(app, root) {
 
 export function installLoot() {
   installLootService();
+  installLootArtwork();
   preloadLootAudio(game.settings.get(ID, LOOT_SOUND_DEFAULTS) ?? {});
   Hooks.on("hoverToken", (object, hovering) => {
     const token = object.document;
@@ -705,6 +695,7 @@ export function installLoot() {
     for (const token of canvas.tokens?.placeables ?? []) {
       if (token.actor?.uuid !== actor.uuid) continue;
       syncBlinking(token);
+      refreshLootArtwork(token);
       if (token.hasActiveHUD) void token.layer.hud.render();
     }
     for (const app of windows.values()) {

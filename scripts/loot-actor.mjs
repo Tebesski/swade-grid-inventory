@@ -4,29 +4,48 @@ import {createItem} from "./config.mjs";
 import {bindContainerPainter, containerPainter} from "./container-painter.mjs";
 import {CELL} from "./board.mjs";
 import {bindInventory} from "./interactions.mjs";
-import {lootItems, unplacedLootItems} from "./loot-model.mjs";
+import {LOOT_SOUND_DEFAULTS, lootItems, unplacedLootItems} from "./loot-model.mjs";
 import {openLootTemplates} from "./loot-templates.mjs";
 import {lootSoundFields, readLootSounds} from "./loot-ui.mjs";
 import {button, node, readInventoryScroll, renderGrid, renderItemList, restoreInventoryScroll} from "./view.mjs";
 import {a, t} from "./i18n.mjs";
 
-const {HandlebarsApplicationMixin, DialogV2} = foundry.applications.api;
+const {ApplicationV2, HandlebarsApplicationMixin, DialogV2} = foundry.applications.api;
 const {ActorSheetV2} = foundry.applications.sheets;
 const portrait = `modules/${ID}/assets/loot.png`;
 const tokenScale = 0.7;
 const tokenAlpha = 0.7;
 const label = (key, values) => t(`swade-grid-inventory.Loot.${key}`, values);
 const attr = (key, values) => a(`swade-grid-inventory.Loot.${key}`, values);
+const lootImageLabels = {opened: "OpenedImage", locked: "LockedImage"};
+const lootActorDefaults = "lootActorDefaults";
+
+function defaultToken(img) {
+  const {TOKEN_DISPLAY_MODES, TOKEN_DISPOSITIONS} = CONST;
+  return {actorLink: true, disposition: TOKEN_DISPOSITIONS.NEUTRAL,
+    displayName: TOKEN_DISPLAY_MODES.ALWAYS, displayBars: TOKEN_DISPLAY_MODES.NONE,
+    alpha: tokenAlpha, texture: {src: img, scaleX: tokenScale, scaleY: tokenScale}};
+}
 
 export class LootActorSheet extends HandlebarsApplicationMixin(ActorSheetV2) {
   static DEFAULT_OPTIONS = {
     classes: ["swade", "sbs-standard-swade-sheet", "sgi-loot-sheet"],
     position: {width: 480, height: "auto"},
     window: {resizable: true},
-    form: {submitOnChange: true}
+    form: {submitOnChange: true},
+    actions: {pickLootPortrait: LootActorSheet.#pickPortrait}
   };
 
   static PARTS = {sheet: {template: `modules/${ID}/templates/loot-actor.hbs`}};
+
+  static #pickPortrait() {
+    if (!this.isEditable) return;
+    const actor = this.actor;
+    return new foundry.applications.apps.FilePicker({
+      type: "image", current: actor.img,
+      callback: path => saveLootConfiguration(actor, {}, {texture: {src: path}}, path).catch(warn)
+    }).render({force: true});
+  }
 
   async _prepareContext(options) {
     return {...await super._prepareContext(options), actor: this.actor, editable: this.isEditable};
@@ -99,17 +118,20 @@ export class LootActorSheet extends HandlebarsApplicationMixin(ActorSheetV2) {
 }
 
 export function registerLootActor() {
+  game.settings.register(ID, lootActorDefaults, {scope: "world", config: false, type: Object, default: {}});
+  game.settings.registerMenu(ID, "editLootSoundDefaults", {name: label("DefaultOptions"), label: label("ConfigureOptions"),
+    hint: label("DefaultOptionsHint"), type: LootOptionsMenu, icon: "fa-solid fa-box-open", restricted: true});
   class LootData extends foundry.abstract.TypeDataModel {
     static defineSchema() { return {}; }
 
     async _preCreate(data, options, user) {
       if (await super._preCreate(data, options, user) === false) return false;
-      const {TOKEN_DISPLAY_MODES, TOKEN_DISPOSITIONS} = CONST;
-      const img = data.img || portrait;
-      const defaults = {actorLink: true, disposition: TOKEN_DISPOSITIONS.NEUTRAL,
-        displayName: TOKEN_DISPLAY_MODES.ALWAYS, displayBars: TOKEN_DISPLAY_MODES.NONE,
-        alpha: tokenAlpha, texture: {src: img, scaleX: tokenScale, scaleY: tokenScale}};
-      this.parent.updateSource({img, prototypeToken: foundry.utils.mergeObject(defaults, data.prototypeToken ?? {})});
+      const defaults = game.settings.get(ID, lootActorDefaults);
+      const img = data.img || defaults.img || portrait;
+      const token = foundry.utils.mergeObject(defaultToken(img), defaults.appearance ?? {});
+      const loot = {...defaults.loot, ...data.flags?.[ID]?.loot};
+      this.parent.updateSource({img, prototypeToken: foundry.utils.mergeObject(token, data.prototypeToken ?? {}),
+        flags: {...data.flags, [ID]: {...data.flags?.[ID], loot}}});
     }
   }
   CONFIG.Actor.dataModels[LOOT] = LootData;
@@ -123,16 +145,40 @@ const displayNames = {
   HOVER: "TOKEN.DISPLAY_HOVER", OWNER: "TOKEN.DISPLAY_OWNER", ALWAYS: "TOKEN.DISPLAY_ALWAYS"
 };
 
+class LootOptionsMenu extends ApplicationV2 {
+  async render() {
+    const defaults = game.settings.get(ID, lootActorDefaults);
+    const img = defaults.img || portrait;
+    const token = foundry.utils.mergeObject(defaultToken(img), defaults.appearance ?? {});
+    const {loot = {}} = defaults;
+    try {
+      const result = await lootSettingsDialog(label("DefaultOptions"), token,
+        {...loot, sounds: game.settings.get(ID, LOOT_SOUND_DEFAULTS)}, img);
+      if (result) {
+        const {sounds, ...loot} = result.loot;
+        await game.settings.set(ID, lootActorDefaults, {img: result.img, appearance: result.appearance, loot});
+        await game.settings.set(ID, LOOT_SOUND_DEFAULTS, sounds);
+      }
+    } catch (error) { warn(error); }
+    return this;
+  }
+}
+
 async function editLootActor(actor) {
-  const loot = actor.flags?.[ID]?.loot ?? {};
+  const result = await lootSettingsDialog(label("TitleSettings", {name: actor.name}), actor.token ?? actor.prototypeToken,
+    actor.flags?.[ID]?.loot ?? {});
+  if (result) await saveLootConfiguration(actor, result.loot, result.appearance);
+}
+
+function lootSettingsDialog(title, token, loot, closedImage) {
   const grid = loot.grid ?? {};
-  const token = actor.token ?? actor.prototypeToken;
+  const imageFields = closedImage === undefined ? lootImageLabels : {closed: "ClosedImage", ...lootImageLabels};
   const modes = Object.entries(CONST.TOKEN_DISPLAY_MODES).map(([key, value]) =>
     `<option value="${value}" ${token.displayName === value ? "selected" : ""}>${foundry.utils.escapeHTML(game.i18n.localize(displayNames[key]))}</option>`).join("");
   let painted;
-  const result = await DialogV2.wait({
+  return DialogV2.wait({
     classes: ["sbs-standard-swade-sheet", "sgi-loot-settings"],
-    window: {title: label("TitleSettings", {name: actor.name})},
+    window: {title},
     position: {width: 500},
     content: `
       <fieldset><legend>${attr("Layout")}</legend>
@@ -145,6 +191,10 @@ async function editLootActor(actor) {
         </div>
       </fieldset>
       <fieldset><legend>${attr("Token")}</legend>
+        ${Object.entries(imageFields).map(([state, label]) => `
+          <div class="form-group"><label for="sgi-loot-image-${state}">${attr(label)}</label><div class="form-fields">
+            <file-picker id="sgi-loot-image-${state}" name="${state}Image" type="image" value="${foundry.utils.escapeHTML(state === "closed" ? closedImage : loot.images?.[state] ?? "")}"></file-picker>
+          </div></div>`).join("")}
         <div class="form-group"><label for="sgi-loot-blinking">${attr("Blinking")}</label>
           <div class="form-fields"><input id="sgi-loot-blinking" type="checkbox" name="blinking" ${loot.blinking ? "checked" : ""}></div></div>
         <div class="form-group"><label for="sgi-loot-display">${attr("DisplayName")}</label><div class="form-fields"><select id="sgi-loot-display" name="displayName">${modes}</select></div></div>
@@ -165,8 +215,11 @@ async function editLootActor(actor) {
       if (!form.reportValidity()) throw new Error(label("InvalidToken"));
       const enabled = form.elements.grid.checked;
       const shape = enabled ? painted() : grid;
+      const readImage = state => form.querySelector(`file-picker[name="${state}Image"]`).value.trim();
       return {
+        ...(closedImage !== undefined && {img: readImage("closed") || portrait}),
         loot: {locked: form.elements.locked.checked, blinking: form.elements.blinking.checked,
+          images: Object.fromEntries(Object.keys(lootImageLabels).map(state => [state, readImage(state)])),
           grid: {...grid, ...shape, enabled}, sounds: readLootSounds(form)},
         appearance: {
           displayName: Number(form.elements.displayName.value), alpha: form.elements.alpha.valueAsNumber,
@@ -176,5 +229,4 @@ async function editLootActor(actor) {
     }}],
     rejectClose: false
   });
-  if (result) await saveLootConfiguration(actor, result.loot, result.appearance);
 }

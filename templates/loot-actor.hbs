@@ -1,6 +1,6 @@
 <div class="sgi-loot-sheet-content">
   <header class="sgi-loot-editor-header">
-    <img class="sgi-loot-portrait" src="{{actor.img}}" alt="" {{#if editable}}data-action="editImage" data-edit="img"
+    <img class="sgi-loot-portrait" src="{{actor.img}}" alt="" {{#if editable}}data-action="pickLootPortrait"
       role="button" tabindex="0" aria-label="{{localize 'swade-grid-inventory.Loot.ChangePortrait'}}"
       data-tooltip-text="{{localize 'swade-grid-inventory.Loot.ChangePortrait'}}"{{/if}}>
     <input type="text" name="name" value="{{actor.name}}" aria-label="{{localize 'DOCUMENT.Name'}}" {{disabled (not editable)}}>

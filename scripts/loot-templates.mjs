@@ -32,6 +32,8 @@ function templateSettings(actor, included) {
 
   const {displayName, alpha, texture: {src, scaleX, scaleY}} = actor.token ?? actor.prototypeToken;
   loot.blinking = !!current.blinking;
+  const {opened = "", locked = ""} = current.images ?? {};
+  loot.images = {opened, locked};
   return {loot, portrait: actor.img, appearance: {displayName, alpha, texture: {src, scaleX, scaleY}}};
 }
 
