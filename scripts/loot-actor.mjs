@@ -41,7 +41,7 @@ export class LootActorSheet extends HandlebarsApplicationMixin(ActorSheetV2) {
   static #pickPortrait() {
     if (!this.isEditable) return;
     const actor = this.actor;
-    return new foundry.applications.apps.FilePicker({
+    return new foundry.applications.apps.FilePicker.implementation({
       type: "image", current: actor.img,
       callback: path => saveLootConfiguration(actor, {}, {texture: {src: path}}, path).catch(warn)
     }).render({force: true});
