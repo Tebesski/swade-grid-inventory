@@ -429,6 +429,70 @@ test("blank sound flags provide per-action defaults after item and flag-specific
   assert.equal(soundPath(potion, "equip", rules), undefined);
 });
 
+test("sound rule wildcards retain flag namespaces and AND/OR grouping", () => {
+  const previous = globalThis.game;
+  const longsword = item("longsword", "weapon", {config: {tags: ["metal", "longsword"]}});
+  const shortsword = item("shortsword", "weapon", {config: {tags: ["wood", "shortsword"]}});
+  const api = {
+    getFlags: document => document === longsword ? ["longsword", "sharp"] : ["shortsword"],
+    normalizeFlag: name => name.toLowerCase()
+  };
+  globalThis.game = {modules: new Map([["swade-better-effects", {api}]])};
+  try {
+    for (const sword of [longsword, shortsword]) {
+      for (const flag of ["*sword*", "#*sword*"]) {
+        assert.equal(soundPath(sword, "drag", [{flag, drag: "blade*.ogg"}]), "blade*.ogg");
+      }
+    }
+    const rules = [{flag: "long*, #met*; short*, #met*", drag: "metal.ogg"}];
+    assert.equal(soundPath(longsword, "drag", rules), "metal.ogg");
+    assert.equal(soundPath(shortsword, "drag", rules), undefined);
+    assert.equal(soundPath(longsword, "drag", [{flag: "#sh*; met*", drag: "wrong.ogg"}]), undefined);
+    assert.equal(soundPath(longsword, "drag", [{flag: "#*s.ord*", drag: "wrong.ogg"}]), undefined);
+  } finally {
+    globalThis.game = previous;
+  }
+});
+
+test("sound rules match SWADE types without item flags and combine types with tags", () => {
+  const sword = item("sword", "weapon");
+  const taggedSword = item("tagged-sword", "weapon", {config: {tags: ["metal"]}});
+  const helmet = item("helmet", "armor");
+  for (const flag of ["weapon", "WEAP*", "armor;weapon"]) {
+    assert.equal(soundPath(sword, "drag", [{flag, drag: "item.ogg"}]), "item.ogg");
+  }
+  const rules = [{flag: "weapon,#met*;armor", drag: "item.ogg"}];
+  assert.equal(soundPath(sword, "drag", rules), undefined);
+  assert.equal(soundPath(taggedSword, "drag", rules), "item.ogg");
+  assert.equal(soundPath(helmet, "drag", rules), "item.ogg");
+  assert.equal(soundPath(sword, "drag", [{flag: "#weapon", drag: "item.ogg"}]), undefined);
+});
+
+test("sound priority uses the best matching branch per action and preserves rule order for ties", () => {
+  const previous = globalThis.game;
+  const sword = item("sword", "weapon", {config: {tags: ["metal"], sounds: {place: "custom.ogg"}}});
+  const bow = item("bow", "weapon");
+  const api = {getFlags: document => document === sword ? ["sword"] : [], normalizeFlag: name => name};
+  globalThis.game = {modules: new Map([["swade-better-effects", {api}]])};
+  try {
+    const rules = [
+      {flag: "weapon", drag: "weapon.ogg", equip: "weapon-equip.ogg"},
+      {flag: "sword;weapon", drag: "alternative.ogg"},
+      {flag: "weapon,*sword*", drag: "wildcard.ogg"},
+      {flag: "weapon,#metal", drag: "tag.ogg", place: "tag-place.ogg"},
+      {flag: "weapon,sword", drag: "sword.ogg"}
+    ];
+    assert.equal(soundPath(sword, "drag", rules), "tag.ogg");
+    assert.equal(soundPath(bow, "drag", rules), "weapon.ogg");
+    assert.equal(soundPath(sword, "equip", rules), "weapon-equip.ogg");
+    assert.equal(soundPath(sword, "place", rules), "custom.ogg");
+    assert.equal(soundPath(sword, "drag", [rules[0], rules[1]]), "alternative.ogg");
+    assert.equal(soundPath(sword, "drag", [rules[0], {flag: "*sword*", drag: "flag.ogg"}]), "flag.ogg");
+  } finally {
+    globalThis.game = previous;
+  }
+});
+
 test("sound actions fall through matching rules independently before using their own default", () => {
   const money = item("notes", MONEY, {config: {tags: ["money", "paper"]}});
   const stone = item("stone", "gear");

@@ -20,22 +20,88 @@ export const normalizeSoundDefaults = value => typeof value === "string"
   ? Object.fromEntries(EVENTS.map(event => [event, value]))
   : value ?? {};
 
+function matchesWildcard(flags, pattern) {
+  const parts = pattern.split(/\*+/);
+  const prefix = parts.shift();
+  const suffix = parts.pop();
+  for (const flag of flags) {
+    if (!flag.startsWith(prefix) || !flag.endsWith(suffix)) continue;
+    const end = flag.length - suffix.length;
+    let offset = prefix.length;
+    for (const part of parts) {
+      const match = flag.indexOf(part, offset);
+      offset = match < 0 ? Infinity : match + part.length;
+      if (offset > end) break;
+    }
+    if (offset <= end) return true;
+  }
+  return false;
+}
+
+function outranks(candidate, current) {
+  if (!current) return true;
+  for (let index = 0; index < candidate.length; index++) {
+    if (candidate[index] !== current[index]) return candidate[index] > current[index];
+  }
+  return false;
+}
+
 export function soundPath(item, event, rules = [], defaults) {
+  const path = value => typeof value === "string" ? value.trim() : "";
+  const itemSettings = settings(item);
+  const override = path(itemSettings.sounds?.[event]);
+  if (override) return override;
+
   const effects = globalThis.game?.modules?.get("swade-better-effects")?.api;
   let flags;
-  const matches = expression => expression.split(";").some(group => group.split(",").every(value => {
-    const flag = value.trim();
-    if (!flag) return false;
-    if (flag.startsWith("#")) return matchesFlag(item, flag);
+  const matchesEffect = (flag, wildcard) => {
     if (!effects?.getFlags) return false;
     flags ??= new Set(effects.getFlags(item));
+    if (wildcard) {
+      // Use Better Effects' flag spelling while preserving the wildcard characters.
+      const pattern = flag.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+        .replace(/[^a-z0-9*]+/g, "-").replace(/^-+|-+$/g, "");
+      return matchesWildcard(flags, pattern);
+    }
     return flags.has(effects.normalizeFlag(flag));
-  }));
-  const path = value => typeof value === "string" ? value.trim() : "";
-  return path(settings(item).sounds?.[event])
-    || path(rules.find(rule => path(rule[event]) && rule.flag?.trim() && matches(rule.flag))?.[event])
-    || path(rules.find(rule => path(rule[event]) && !rule.flag?.trim())?.[event])
-    || path(normalizeSoundDefaults(defaults)[event]) || undefined;
+  };
+  const matchGroup = group => {
+    const selectors = new Set(group.split(",").map(value => value.trim().toLowerCase()));
+    let flagTier = 0;
+    let exact = 0;
+    for (const selector of selectors) {
+      if (!selector) return;
+      const wildcard = selector.includes("*");
+      const isTag = selector.startsWith("#");
+      const flagMatch = isTag
+        ? (wildcard ? matchesWildcard(itemSettings.tags ?? [], selector.slice(1)) : matchesFlag(item, selector))
+        : matchesEffect(selector, wildcard);
+      if (flagMatch) flagTier = 1;
+      else if (isTag || !(wildcard ? item.type && matchesWildcard([item.type], selector) : item.type === selector)) return;
+      if (!wildcard) exact++;
+    }
+    return [flagTier, selectors.size, exact];
+  };
+
+  let bestRank;
+  let bestPath;
+  let blankRulePath;
+  for (const rule of rules) {
+    const sound = path(rule[event]);
+    if (!sound) continue;
+    const expression = rule.flag?.trim();
+    if (!expression) {
+      blankRulePath ??= sound;
+      continue;
+    }
+    for (const group of expression.split(";")) {
+      const rank = matchGroup(group);
+      if (!rank || !outranks(rank, bestRank)) continue;
+      bestRank = rank;
+      bestPath = sound;
+    }
+  }
+  return bestPath || blankRulePath || path(normalizeSoundDefaults(defaults)[event]) || undefined;
 }
 
 export async function playSound(item, event) {

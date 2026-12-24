@@ -221,7 +221,7 @@
          "placeholderBlankforallitems_7fe3c11165": "placeholder=\"Blank for all items\"",
          "Removesoundrule_7dd9e803b1": "Remove sound rule",
          "DefaultSounds": "Default sounds",
-         "LeaveItemflagblanktoset_552400b53e": "Leave Item flag blank to set a default for all items. Use #tag for Inventory Flag Tags and bare names for Better Effects flags. Separate required flags with commas and alternatives with semicolons. Use * for a random matching audio file.",
+         "LeaveItemflagblanktoset_552400b53e": "Leave Item flag blank to set a default for all items. Use #tag for Inventory Flag Tags and bare names for SWADE item types or Better Effects flags. Separate required matches with commas and alternatives with semicolons. Use * to match part of a type, flag, or tag, or to pick a random matching audio file in a sound path. Flag and tag matches take priority over type-only matches, followed by the number of required matches, exact matches, and rule order.",
          "Addrule_a27cff51a2": "Add rule",
          "Inventorysounds_9f3a6c1a31": "Inventory sounds",
          "Playpickupequipandplacementsounds_34f0d1e7ea": "Play pickup, equip, and placement sounds on this client.",
