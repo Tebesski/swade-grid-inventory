@@ -105,7 +105,7 @@ export function rechargeItem(actor, source) {
 
 export function itemActions(item) {
   const actions = [];
-  if (item.type === "weapon") {
+  if (item.type === "weapon" || item.type === "shield" && item.system?.isMelee) {
     actions.push({key: "formula", label: sbsI18n("swade-grid-inventory.UI.Attack_4cd548f3cc"), icon: "fa-solid fa-crosshairs"});
     if (item.system.damage) actions.push({key: "damage", label: sbsI18n("swade-grid-inventory.UI.Damage_0c874f581a"), icon: "fa-solid fa-dice-d6"});
   }

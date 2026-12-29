@@ -5,6 +5,7 @@ export function packGrids(grids, availableColumns) {
   const placed = [];
   const occupied = [];
   let hasPattern = false;
+  let right = 0;
   for (const {width, height, pattern} of grids) {
     const rows = pattern ? pattern.map(row => {
       let bits = 0n;
@@ -12,20 +13,21 @@ export function packGrids(grids, availableColumns) {
       return bits;
     }) : Array(height).fill((1n << BigInt(width)) - 1n);
     const bottom = occupied.length;
-    const right = Math.max(0, ...placed.map(region => region.x + region.width));
+    const shifted = [];
+    const neighbors = [];
     let position = (hasPattern ? search(right, bottom - height) : null) ?? search(columns, bottom);
     function search(limit, lastRow) {
       for (let y = 0; y <= lastRow; y++) {
         candidate: for (let x = 0; x + width <= limit; x++) {
           let adjacent = !placed.length;
-          const shift = BigInt(x);
+          const mask = shifted[x] ??= rows.map(bits => bits << BigInt(x));
           for (let row = 0; row < height; row++) {
-            const cells = rows[row] << shift;
+            const cells = mask[row];
             const at = y + row;
             const same = occupied[at] ?? 0n;
             if (cells & same) continue candidate;
-            const neighbors = (same << 1n) | (same >> 1n) | (occupied[at - 1] ?? 0n) | (occupied[at + 1] ?? 0n);
-            adjacent ||= Boolean(cells & neighbors);
+            adjacent ||= Boolean(cells & (neighbors[at] ??= (same << 1n) | (same >> 1n)
+              | (occupied[at - 1] ?? 0n) | (occupied[at + 1] ?? 0n)));
           }
           if (adjacent) return {x, y};
         }
@@ -40,6 +42,7 @@ export function packGrids(grids, availableColumns) {
         for (const region of placed) region.x -= x;
         for (let i = 0; i < bottom; i++) occupied[i] = (occupied[i] ?? 0n) << BigInt(-x);
         columns -= x;
+        right -= x;
         x = 0;
       }
       columns = Math.max(columns, x + width);
@@ -51,6 +54,7 @@ export function packGrids(grids, availableColumns) {
       occupied[at] = (occupied[at] ?? 0n) | (rows[row] << shift);
     }
     placed.push({...position, width, height});
+    right = Math.max(right, position.x + width);
     hasPattern ||= Boolean(pattern);
   }
   return placed;

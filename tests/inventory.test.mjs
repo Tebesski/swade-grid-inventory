@@ -3,18 +3,28 @@ import test from "node:test";
 import {
   CONTAINER, DEFAULT_SLOTS, ID, MONEY, bestSlotPlacement, buildState, contentsWeight, equipStatus, equippedWeightOf, findSpace, isHudInventoryItem,
   canEquipInSlot, canRepositionInGrid, containerQuantities, fitListContents, fitsSlot, gridDrop, gridError, loadedWeight,
-  isActiveSlotItem, matchesInventoryQuery, planMove, repositionGridPair, slotItems, swapPlacements
+  isActiveSlotItem, matchesInventoryQuery, planMove, replacementFits, repositionGridPair, slotItems, swapPlacements
 } from "../scripts/model.mjs";
 import {layeredArmorSources, layeredArmorStrength} from "../scripts/armor.mjs";
 import {packGrids} from "../scripts/board.mjs";
 import {cellKey, containerShape, displayedShape, serializeCells, shapeCells, traceCells} from "../scripts/container-shape.mjs";
 import {firstSlotPosition, placeLayoutEntry, slotCells} from "../scripts/slot-layout.mjs";
-import {canSplit, checkConfiguration, checkQuantityUpdate, duplicateItem, equip, grip, move, rotate, rotation, trySwap} from "../scripts/actions.mjs";
+import {canSplit, checkConfiguration, checkQuantityUpdate, duplicateItem, equip, grip, move, previewSwap, rotate, rotation, trySwap} from "../scripts/actions.mjs";
 import {preserveTransferPlacement, transferActorDrop} from "../scripts/transfers.mjs";
 import {soundPath} from "../scripts/sounds.mjs";
+import {soundFlagSuggestions} from "../scripts/sound-flag-input.mjs";
+import {installNativeDragPreview, previewPickup} from "../scripts/drag.mjs";
+import {gridTarget, lootGridOccupancy, previewGridSwap} from "../scripts/grid-preview.mjs";
 
 const slot = (slot, twoHands = false) => ({kind: "slot", slot, twoHands});
 const cell = (container, x = 0, y = 0, rotated = false) => ({kind: "grid", container, x, y, rotated});
+
+test("shields record the hand or grip selected in Grid Inventory", () => {
+  const shield = {type: "shield", system: {equipStatus: 3}};
+  assert.equal(equipStatus(shield, slot("main-hand")), 4);
+  assert.equal(equipStatus(shield, slot("off-hand")), 2);
+  assert.equal(equipStatus(shield, slot("off-hand", true)), 5);
+});
 
 function item(id, type, {config = {}, system = {}, placement} = {}) {
   return {id, name: id, type, system: {equipStatus: 1, ...system}, flags: {[ID]: {item: config, placement}}};
@@ -24,6 +34,51 @@ function bag(config = {}) {
   return item("bag", "gear", {config: {container: {enabled: true, width: 3, height: 2, ...config}},
     placement: slot("backpack")});
 }
+
+test("native compendium drags resolve the full footprint once and clear it after dropping", async () => {
+  const original = {foundry: globalThis.foundry, CONFIG: globalThis.CONFIG};
+  const callbacks = new Map();
+  const doc = {addEventListener(name, callback, {capture} = {}) { callbacks.set(`${name}:${!!capture}`, callback); }};
+  const row = {ownerDocument: doc, closest: () => row, addEventListener(_name, callback) { row.start = callback; }};
+  const blade = item("blade", "weapon", {config: {width: 3, height: 2, footprint: ["###", ".#."]}});
+  const data = {type: "Item", uuid: "Compendium.test.inventory.Item.blade"};
+  let requests = 0;
+  globalThis.foundry = {applications: {ux: {TextEditor: {implementation: {getDragEventData: event => event.data}}}}};
+  globalThis.CONFIG = {Item: {documentClass: {async fromDropData(received) {
+    assert.equal(received, data);
+    requests++;
+    return blade;
+  }}}};
+  try {
+    installNativeDragPreview(doc);
+    callbacks.get("dragstart:true")({target: row});
+    row.start({data});
+    callbacks.get("dragstart:false")({data});
+    await Promise.resolve();
+    assert.equal(requests, 1);
+    assert.equal(previewPickup({target: row}).item, blade);
+    callbacks.get("drop:true")();
+    assert.equal(previewPickup({target: row}), undefined);
+  } finally {
+    Object.assign(globalThis, original);
+  }
+});
+
+test("loot grid previews account for hidden footprints, painted holes, and swap rotation", () => {
+  const container = "loot";
+  const surface = {dataset: {sgiGrid: container}};
+  const shape = {width: 4, height: 2, pattern: ["##.#", "####"]};
+  const replaced = {id: "revealed", footprint: {x: 0, y: 0, width: 1, height: 1}};
+  const hidden = {footprint: {x: 0, y: 1, width: 1, height: 1}};
+  const state = lootGridOccupancy(container, shape, [replaced, hidden]);
+  const blade = item("blade", "weapon", {config: {width: 1, height: 2}});
+  const target = gridTarget(surface, {x: 1, y: 1}, blade, false, {x: 0, y: 1});
+  assert.deepEqual(target, cell(container, 1, 0));
+  assert.equal(replacementFits(state, blade, null, target), true);
+  assert.equal(replacementFits(state, blade, null, cell(container, 2, 0)), false);
+  assert.equal(replacementFits(state, blade, replaced, cell(container, 0, 0)), false);
+  assert.deepEqual(previewGridSwap(state, blade, replaced, cell(container), false), cell(container, 0, 0, true));
+});
 
 test("attachment settings stow an incompatible occupant with its contents or send it to Unplaced", () => {
   const parent = bag({width: 1, height: 1});
@@ -99,6 +154,24 @@ test("same-grid swaps match full planning without modifying the original occupan
   const conflict = buildState([...items, rejected], DEFAULT_SLOTS);
   assert.equal(canRepositionInGrid(conflict, shaped, cell(pack.id, 1, 1)), false);
   assert.equal(repositionGridPair(conflict, shaped, small), undefined);
+});
+
+test("the cross-grid move shortcut respects quantity limits and defers weight-limited moves", () => {
+  const pack = bag();
+  const pouch = item("pouch", CONTAINER, {config: {container: {width: 2, height: 1, quantityLimit: 2}}});
+  const itemToMove = item("gear", "gear", {placement: cell(pack.id), system: {quantity: 2}});
+  const existing = item("existing", "gear", {placement: cell(pouch.id, 1)});
+  const target = cell(pouch.id);
+  const items = [pack, pouch, itemToMove, existing];
+  const before = buildState(items, DEFAULT_SLOTS);
+  assert.equal(canRepositionInGrid(before, itemToMove, target, {betweenGrids: true}), true);
+  assert.match(gridError(before, itemToMove, target), /at most 2/);
+  const clear = buildState(items.slice(0, -1), DEFAULT_SLOTS);
+  assert.equal(gridError(clear, itemToMove, target), "");
+  assert.deepEqual(planMove(items.slice(0, -1), DEFAULT_SLOTS, itemToMove, target, clear), new Map([[itemToMove.id, target]]));
+  pouch.flags[ID].item.container.limit = 1;
+  const limited = buildState(items.slice(0, -1), DEFAULT_SLOTS);
+  assert.equal(canRepositionInGrid(limited, itemToMove, target, {betweenGrids: true}), false);
 });
 
 test("occupied equipment slots swap only when both items are eligible", () => {
@@ -427,6 +500,12 @@ test("blank sound flags provide per-action defaults after item and flag-specific
   assert.equal(soundPath(potion, "drag", rules), "sfx/potion.ogg");
   assert.equal(soundPath(potion, "place", rules), "sfx/custom.ogg");
   assert.equal(soundPath(potion, "equip", rules), undefined);
+});
+
+test("sound flag suggestions split compound rules and preserve the flag namespace", () => {
+  const rules = [{flag: "#Metal,metal; #leather"}, {flag: "weapon;#metal;#*sword*; *sword*"}, {flag: ""}];
+  assert.deepEqual(soundFlagSuggestions(rules, true), ["leather", "metal", "sword"]);
+  assert.deepEqual(soundFlagSuggestions(rules, false), ["metal", "sword", "weapon"]);
 });
 
 test("sound rule wildcards retain flag namespaces and AND/OR grouping", () => {
@@ -924,7 +1003,7 @@ test("inventory copies and transfers preserve stacks and loaded containers", asy
   const add = (owner, doc) => {
     doc.actor = owner;
     doc.toObject = () => ({_id: doc.id, name: doc.name, type: doc.type,
-      system: structuredClone(doc.system), flags: structuredClone(doc.flags)});
+      system: structuredClone(doc.system), flags: structuredClone(doc.flags), _stats: structuredClone(doc._stats)});
     owner.items.set(doc.id, doc);
     return doc;
   };
@@ -1166,7 +1245,21 @@ test("inventory copies and transfers preserve stacks and loaded containers", asy
     const swapPack = add(swapSource, item("swap-pack", CONTAINER, {placement: cell("grid")}));
     add(swapSource, item("inside", "gear", {placement: cell(swapPack.id), system: {quantity: 3}}));
     const swapStack = add(swapTarget, item("swap-stack", "gear", {placement: cell("list"), system: {quantity: 4}}));
+    const serializePack = swapPack.toObject;
+    swapPack.toObject = () => { throw new Error("The hover preview should not serialize the Item document."); };
+    assert.equal(previewSwap(swapTarget, swapPack, swapStack).container, "list");
+    assert.deepEqual(swapPack.flags[ID].placement, cell("grid"));
+    swapPack.toObject = serializePack;
     const originalBatch = foundry.documents.modifyBatch;
+    foundry.documents.modifyBatch = async operations => {
+      const result = await originalBatch(operations);
+      if (operations[0].action === "create" && operations.length === 2) swapPack._stats = {modifiedTime: 123};
+      return result;
+    };
+    await assert.rejects(trySwap(swapTarget, swapPack, swapStack), /changed while the swap/);
+    assert.equal(swapSource.items.get(swapPack.id), swapPack);
+    assert.equal(swapTarget.items.get(swapStack.id), swapStack);
+    assert.equal(swapTarget.items.size, 2);
     foundry.documents.modifyBatch = operations => originalBatch(operations[0].action === "create" && operations.length === 2
       ? operations.slice(0, 1) : operations);
     await assert.rejects(trySwap(swapTarget, swapPack, swapStack), /could not be copied/);

@@ -3,6 +3,7 @@ import {move, rotation, warn} from "./actions.mjs";
 import {isLootToken} from "./loot-model.mjs";
 import {lootRequest} from "./loot-service.mjs";
 import {playerLooter} from "./loot-ui.mjs";
+import {dropLootItem} from "./loot-drag.mjs";
 
 export function installTokenDrops() {
   document.addEventListener("drop", event => {
@@ -45,6 +46,10 @@ export function dropItemOnToken(canvas, data) {
       && data.y >= bounds.y && data.y <= bounds.y + bounds.height;
   });
   if (!token) return;
+  if (data.sgiLoot) {
+    void dropLootItem(data.sgiLoot, token.actor, undefined, data.sgiRotation).catch(warn);
+    return false;
+  }
   void (async () => {
     const item = await CONFIG.Item.documentClass.fromDropData(data);
     if (!item || !await handleTokenGearDrop(token, item, data)) throw new Error("Only inventory items can be dropped onto a token.");

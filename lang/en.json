@@ -1,4 +1,7 @@
 {
+   "swade-grid-inventory.SoundFlags.Pick": "Inventory sound flags",
+   "swade-grid-inventory.SoundFlags.Search": "Search sound flags",
+   "swade-grid-inventory.SoundFlags.Empty": "No sound flags configured for this field.",
    "swade-grid-inventory.Armor.LayerLimit": "You can wear up to two layers of armor over {location}.",
    "swade-grid-inventory.Armor.LayeredStrength": "While layered: {requirement}",
    "swade-grid-inventory.Loot.AddItem": "Add Item",
@@ -28,6 +31,8 @@
    "swade-grid-inventory.Loot.OpenSound": "Open loot",
    "swade-grid-inventory.Loot.CloseSound": "Close loot",
    "swade-grid-inventory.Loot.SearchSound": "Looting loop",
+   "swade-grid-inventory.Loot.MuteSound": "Disable all sounds",
+   "swade-grid-inventory.Loot.EnableSound": "Enable {sound}",
    "swade-grid-inventory.Loot.OpenSheet": "Open Loot actor sheet",
    "swade-grid-inventory.Loot.Save": "Save",
    "swade-grid-inventory.Loot.SaveFailed": "The Loot inventory settings could not be saved.",

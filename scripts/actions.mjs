@@ -1,6 +1,6 @@
 import {t as sbsI18n, a as sbsI18nAttribute} from "./i18n.mjs";
 import {
-  CONTAINER, HANDS, ID, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
+  CONTAINER, HANDS, ID, LOOT, baseSlots, bestSlotPlacement, buildState, canRepositionInGrid, equipmentPlacement, equipStatus,
   findSpace, fitListContents, fitLootGrid, fitsSlot, gridError, isGear, planMove,
   containerQuantityError, hasInventory, inventoryParent, isNaturalWeapon, isPartyStorage, lootStorage, plannedInventory, readPlacement,
   replacementFits, replacementPlacements, repositionGridPair, settings, storageError, swapPlacements, validateExchange, weightContainerError
@@ -87,16 +87,16 @@ export function saveLootConfiguration(actor, changes, appearance, portrait, temp
 
 export function placeNewLootItem(item, _data, options) {
   const actor = item.actor;
-  if (options.sgiTransfer || item.flags?.[ID]?.placement || !isGear(item) || !lootStorage(actor)?.list) return;
+  if (actor?.type !== LOOT || options.sgiTransfer || item.flags?.[ID]?.placement || !isGear(item) || !lootStorage(actor).list) return;
   const placement = findSpace(inventory(actor), item);
   if (placement) item.updateSource(placementUpdate(item, placement));
 }
 
 export function checkQuantityUpdate(item, changes) {
-  const actor = item.actor;
-  if (!hasInventory(actor) && actor?.type !== "npc") return;
   const quantity = changes.system?.quantity ?? changes["system.quantity"];
   if (quantity == null || Number(quantity) <= Number(item.system.quantity)) return;
+  const actor = item.actor;
+  if (!hasInventory(actor) && actor?.type !== "npc") return;
   const state = inventory(actor);
   if (bulkEnabled()) {
     const edited = item.clone(changes, {keepId: true});
@@ -116,10 +116,10 @@ export function checkQuantityUpdate(item, changes) {
 }
 
 export function checkBulkPlacementUpdate(item, changes, options = {}) {
-  if (!bulkEnabled() || options.sgiBulkValidated || item.actor?.type !== "character") return;
+  if (options.sgiBulkValidated || item.actor?.type !== "character") return;
   const moved = changes.system?.equipStatus != null || changes["system.equipStatus"] != null
     || changes[`flags.${ID}.placement`] != null || changes.flags?.[ID]?.placement != null;
-  if (!moved) return;
+  if (!moved || !bulkEnabled()) return;
   const actor = item.actor;
   const nextItem = item.clone(changes, {keepId: true});
   const before = inventory(actor);
@@ -233,7 +233,7 @@ export function hasInventoryContents(item) {
   return !!item.actor && childrenToCopy(inventory(item.actor)).has(item.id);
 }
 
-function copyItems(item, quantity) {
+function copyItems(item, quantity, {preview = false} = {}) {
   const source = item.actor ? inventory(item.actor) : null;
   const children = source && childrenToCopy(source);
   if (quantity !== undefined && children?.has(item.id)) throw new Error("A loaded container must be moved as a whole.");
@@ -247,7 +247,7 @@ function copyItems(item, quantity) {
   function copy(original, placement) {
     if (copied.has(original.id)) throw new Error("This container has a circular storage link.");
     copied.add(original.id);
-    const data = original.toObject();
+    const data = preview ? previewItemData(original) : original.toObject();
     if (original === item && quantity !== undefined) data.system.quantity = quantity;
     data._id = foundry.utils.randomID();
     data.folder = null;
@@ -275,6 +275,18 @@ function copyItems(item, quantity) {
   }
 }
 
+function previewItemData(item) {
+  // Hover validation only reads inventory fields. Copy the parts of the flags
+  // that placement planning writes, leaving descriptions and effects untouched.
+  const flags = {...item.flags};
+  if (flags[ID]) {
+    flags[ID] = {...flags[ID]};
+    if (flags[ID].placement) flags[ID].placement = {...flags[ID].placement};
+  }
+  if (flags["swade-better-combat"]) flags["swade-better-combat"] = {...flags["swade-better-combat"]};
+  return {flags, system: {...(item._source?.system ?? item.system)}};
+}
+
 function preservesContents(next, imported) {
   return imported.candidates.slice(1).every(child => {
     const actual = next.placements.get(child.id);
@@ -285,19 +297,19 @@ function preservesContents(next, imported) {
   });
 }
 
-function exchangeInto(actor, before, outgoing, incoming, placements) {
+function exchangeInto(actor, before, outgoing, incoming, placements, gmOverride) {
   const leaving = new Set(outgoing.sourceIds);
   const items = [...actor.items.contents.filter(item => !leaving.has(item.id)), ...incoming.candidates];
   const item = incoming.candidates[0];
   for (const target of placements) {
     const next = validateExchange(before, baseSlots(actor), items, new Map([[item.id, target]]));
-    if (!next || !preservesContents(next, incoming) || bulkMaximumError(actor, before, next)) continue;
+    if (!next || !preservesContents(next, incoming) || bulkMaximumError(actor, before, next, gmOverride)) continue;
     return target;
   }
   return null;
 }
 
-function planSwap(actor, item, other, rotated) {
+function planSwap(actor, item, other, rotated, {loot = false, gmOverride, preview = false} = {}) {
   const origin = item?.actor;
   if (!origin?.isOwner || !actor.isOwner || item.pack || origin.system.locked || actor.system.locked) return null;
   if (origin.items.get(item.id) !== item || actor.items.get(other.id) !== other || item === other) return null;
@@ -307,45 +319,49 @@ function planSwap(actor, item, other, rotated) {
     const quick = repositionGridPair(destination, item, other, rotated);
     if (quick !== undefined) return quick && {target: quick.get(item.id), back: quick.get(other.id), changes: quick, destination};
     const plan = swapPlacements(destination, baseSlots(actor), item, other, rotated);
-    if (!plan || bulkMaximumError(actor, destination, plan.next)) return null;
+    if (!plan || bulkMaximumError(actor, destination, plan.next, gmOverride)) return null;
     return {target: plan.changes.get(item.id), back: plan.changes.get(other.id), changes: plan.changes, destination};
   }
   const source = inventory(origin);
-  const from = source.placements.get(item.id);
-  const to = destination.placements.get(other.id);
-  if (from?.kind !== "grid" || to?.kind !== "grid") return null;
+  const position = (state, entry) => state.placements.get(entry.id) ?? (loot && {
+    kind: state.stored.has(entry.id) ? "stored" : "loose", rotated: rotation(state, entry)
+  });
+  const from = position(source, item);
+  const to = position(destination, other);
+  const eligible = loot ? ["grid", "slot", "loose", "stored"] : ["grid"];
+  if (!eligible.includes(from?.kind) || !eligible.includes(to?.kind)) return null;
   const targets = replacementPlacements(item, from, to, rotated)
     .filter(placement => replacementFits(destination, item, other, placement));
   if (!targets.length) return null;
   const returns = replacementPlacements(other, to, from)
     .filter(placement => replacementFits(source, other, item, placement));
   if (!returns.length) return null;
-  const incoming = copyItems(item);
-  const outgoing = copyItems(other);
-  const target = exchangeInto(actor, destination, outgoing, incoming, targets);
+  const incoming = copyItems(item, undefined, {preview});
+  const outgoing = copyItems(other, undefined, {preview});
+  const target = exchangeInto(actor, destination, outgoing, incoming, targets, gmOverride);
   if (!target) return null;
-  const back = exchangeInto(origin, source, incoming, outgoing, returns);
+  const back = exchangeInto(origin, source, incoming, outgoing, returns, gmOverride);
   return back && {target, back, incoming, outgoing};
 }
 
 export function previewSwap(actor, item, other, rotated) {
   try {
-    return planSwap(actor, item, other, rotated)?.target;
+    return planSwap(actor, item, other, rotated, {preview: true})?.target;
   } catch {
     // A malformed container can fail to copy. Let the drop report the error.
     return undefined;
   }
 }
 
-export function trySwap(actor, item, other, rotated, onPlanned) {
+export function trySwap(actor, item, other, rotated, onPlanned, options) {
   const origin = item.actor;
   if (!origin || item.pack) return null;
   const run = async () => {
-    const plan = planSwap(actor, item, other, rotated);
+    const plan = planSwap(actor, item, other, rotated, options);
     if (!plan) return null;
     onPlanned?.(plan.target, [
-      {item, actor, target: plan.target},
-      {item: other, actor: origin, target: plan.back}
+      {item, actor, target: plan.target, destinationId: plan.incoming?.candidates[0].id ?? item.id},
+      {item: other, actor: origin, target: plan.back, destinationId: plan.outgoing?.candidates[0].id ?? other.id}
     ]);
     if (plan.changes) {
       const updates = [...plan.changes].map(([id, placement]) => ({_id: id, ...placementUpdate(plan.destination.items.get(id), placement)}));
@@ -378,9 +394,12 @@ async function exchangeDocuments(actor, origin, {incoming, outgoing, target, bac
   ];
   for (const side of sides) {
     const {arriving, leaving} = side;
+    const sort = side.actor.items.get(leaving.sourceIds[0]).sort;
+    if (Number.isFinite(sort)) arriving.documents[0].sort = sort;
     foundry.utils.mergeObject(arriving.documents[0], placementUpdate(arriving.candidates[0], side.target));
     side.originals = leaving.sourceIds.map(id => side.actor.items.get(id).toObject());
   }
+  let removing = false;
   try {
     // Confirm both copies before deleting either original. Foundry batches can
     // report partial results when another module vetoes a document operation.
@@ -392,6 +411,11 @@ async function exchangeDocuments(actor, origin, {incoming, outgoing, target, bac
     if (sides.some(side => side.arriving.candidates.some(item => !side.actor.items.get(item.id)))) {
       throw new Error("Both items could not be copied for the swap.");
     }
+    if (sides.some(side => side.originals.some(data => {
+      const source = side.actor.items.get(data._id);
+      return !source || source._stats?.modifiedTime !== data._stats?.modifiedTime;
+    }))) throw new Error("An item changed while the swap was in progress.");
+    removing = true;
     await foundry.documents.modifyBatch(sides.map(({actor: parent, leaving}) => ({
       action: "delete", documentName: "Item", parent, ids: [...leaving.sourceIds]
     })));
@@ -399,12 +423,12 @@ async function exchangeDocuments(actor, origin, {incoming, outgoing, target, bac
       throw new Error("Both originals could not be removed for the swap.");
     }
   } catch (error) {
-    for (const side of sides) {
+    if (removing) for (const side of sides) {
       const missing = side.originals.filter(data => !side.actor.items.get(data._id));
       if (missing.length) await side.actor.createEmbeddedDocuments("Item", missing, {keepId: true, sgiTransfer: true});
     }
     // Keep copies available if Foundry could not restore a deleted original.
-    if (sides.every(side => side.originals.every(data => side.actor.items.get(data._id)))) {
+    if (!removing || sides.every(side => side.originals.every(data => side.actor.items.get(data._id)))) {
       for (const side of sides) {
         const copies = side.arriving.candidates.map(item => item.id).filter(id => side.actor.items.get(id));
         if (copies.length) await side.actor.deleteEmbeddedDocuments("Item", copies);
@@ -443,7 +467,7 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity, gmOve
     const state = local ? inventory(actor) : buildState(items, slots, new Map(), false, lootStorage(actor));
     const requested = typeof destination === "function" ? destination(state, candidate) : destination;
     let changes, final;
-    if (local && canRepositionInGrid(state, item, requested)) {
+    if (local && canRepositionInGrid(state, item, requested, {betweenGrids: true})) {
       const error = gridError(state, item, requested);
       if (error) throw new Error(error);
       changes = new Map([[item.id, requested]]);
@@ -481,7 +505,7 @@ function moveItem(actor, source, destination, {owned, onPlanned, quantity, gmOve
     if (local && !updates.length) return target;
     if (onPlanned) {
       const landing = [...changes].map(([id, placement]) => ({
-        item: id === candidate.id ? item : state.items.get(id), actor, target: placement
+        item: id === candidate.id ? item : state.items.get(id), actor, target: placement, destinationId: id
       }));
       onPlanned(target, landing);
     }

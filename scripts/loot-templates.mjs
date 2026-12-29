@@ -2,6 +2,7 @@ import {ID, LOOT} from "./model.mjs";
 import {containerShape} from "./container-shape.mjs";
 import {saveLootConfiguration, warn} from "./actions.mjs";
 import {a, t} from "./i18n.mjs";
+import {LOOT_SOUND_EVENTS} from "./loot-model.mjs";
 
 const {ApplicationV2, DialogV2} = foundry.applications.api;
 const packName = "sgi-loot-templates";
@@ -25,6 +26,7 @@ function templateSettings(actor, included) {
   if (included.includes("sounds")) {
     const {open = "", close = "", search = ""} = current.sounds ?? {};
     loot.sounds = {open, close, search};
+    loot.mutedSounds = Object.fromEntries(LOOT_SOUND_EVENTS.map(event => [event, !!current.mutedSounds?.[event]]));
   }
   if (included.includes("grid")) loot.grid = {...containerShape(current.grid ?? {}), enabled: !!current.grid?.enabled};
   if (included.includes("locked")) loot.locked = !!current.locked;

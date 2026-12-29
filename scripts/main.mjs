@@ -7,6 +7,8 @@ import {partyStorage} from "./party-storage.mjs";
 import {bulkEnabled, bulkTotals, bulkValue, formatBulk, weightToBulk} from "./bulk.mjs";
 import {buildState, CONTAINER, inventoryParent, isGear, isNaturalWeapon, matchesFlag, registerStorageType, settings} from "./model.mjs";
 import {installInventoryAudio, playSound} from "./sounds.mjs";
+import {installNativeDragPreview} from "./drag.mjs";
+import {bindSoundFlagPicker} from "./sound-flag-input.mjs";
 import {checkBulkPlacementUpdate, checkQuantityUpdate, inventory, placeNewLootItem, prepareCarriedItems, storeHeldItems} from "./actions.mjs";
 import {renderNaturalWeapon} from "./natural-weapons.mjs";
 import {installHudInventory} from "./hud.mjs";
@@ -27,7 +29,7 @@ Hooks.once("init", () => {
   registerLootActor();
   registerLootTemplates();
   registerLootSounds();
-  game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker,
+  game.modules.get("swade-grid-inventory").api = {partyStorage, bulkValue, getBulkLoad, handleTokenGearDrop, storeHeldItems, prepareCarriedItems, matchesFlag, playSound, inventory, openSlotPicker, bindSoundFlagPicker,
     containerStorage: Object.freeze({CONTAINER, buildState, inventoryParent, registerStorageType, renderContainerInventory, closeInventory,
       bulkEnabled, formatBulk, weightToBulk,
       totalBulk: (state) => {
@@ -49,6 +51,7 @@ Hooks.once("ready", () => {
   installHudInventory();
   skipNativeGearRows();
   installLoot();
+  installNativeDragPreview();
   if (!game.modules.get("swade-better-setting")?.api?.handlesTokenDrops) {
     Hooks.on("dropCanvasData", dropItemOnToken);
     installTokenDrops();
@@ -76,6 +79,11 @@ Hooks.once("ready", () => {
       renderEquippedWeight(app, root);
       renderNaturalWeapon(app, root);
       renderLayeredArmorStrength(item, root);
+      // Better Effects may inject its field later in the same render hook.
+      if (app.isEditable) queueMicrotask(() => bindSoundFlagPicker(() => {
+        const field = app.element?.querySelector(".sbe-tags-field");
+        return field?.querySelector(".sbe-tags-value") ?? field?.querySelector("input");
+      }, {sheet: app}));
     }
     if (!canConfigureItem(item) || !app.isEditable) return;
     const header = root.querySelector(".window-header");

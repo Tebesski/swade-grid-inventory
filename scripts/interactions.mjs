@@ -1,27 +1,22 @@
 import {t as sbsI18n} from "./i18n.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {
-  HANDS, baseSlots, canEquipInSlot, canLayerArmor, dimensions, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop,
+  HANDS, baseSlots, canEquipInSlot, canLayerArmor, equipmentPlacement, findSpace, gridDrop, gridError, isGear, listDrop, replacementFits,
   isNaturalWeapon, settings, slotItems, storageError
 } from "./model.mjs";
 import {belongsTo, canSplit, duplicateItem, equip, grip, move, previewSwap, remove, retrieve, rotate, rotation, splitStack, store, stow, toggleEquip, trySwap, warn} from "./actions.mjs";
 import {editItem} from "./config.mjs";
-import {DROP_TARGETS, activePickup, cellAt, installPickup} from "./drag.mjs";
+import {DROP_TARGETS, activePickup, cellAt, installPickup, previewPickup} from "./drag.mjs";
 import {playSound, preloadItemSounds} from "./sounds.mjs";
 import {openSlotPicker} from "./slot-picker.mjs";
 import {itemActions, promptUseCharge, rechargeItem, useAction, useCharge} from "./item-use.mjs";
 import {gridItemArtwork, node} from "./view.mjs";
-import {cellKey} from "./container-shape.mjs";
+import {createGridPreview, gridTarget, previewGridSwap} from "./grid-preview.mjs";
 import {clipItemShape, itemShape, renderItemRotation} from "./item-shape.mjs";
 import {footprintOutlineMasks, shapeTierFrame} from "./footprint-tier.mjs";
+import {dropLootItem} from "./loot-drag.mjs";
 
 const inventoryViews = new WeakMap();
-
-function gridTarget(surface, point, item, rotated, offset = {x: 0, y: 0}) {
-  const [width, height] = dimensions(item, rotated);
-  return {kind: "grid", container: surface.dataset.sgiGrid, rotated,
-    x: point.x - Math.min(offset.x, width - 1), y: point.y - Math.min(offset.y, height - 1)};
-}
 
 function dropSurface(target, ownId) {
   const surface = target.closest(DROP_TARGETS);
@@ -294,21 +289,14 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   const cancelPickup = installPickup(layout, getItem, state, actor);
 
   let highlighted;
-  let preview;
-  let previewShape;
-  let panePreview = new Set();
-  const patternCells = new WeakMap();
+  const gridPreview = createGridPreview();
   let cachedFit;
   let lastGridHover;
   const swapsByPickup = new WeakMap();
   function clear() {
     highlighted?.classList.remove("sgi-drop-active", "sgi-drop-invalid");
     highlighted = null;
-    preview?.remove();
-    preview = null;
-    previewShape = null;
-    for (const cell of panePreview) cell.classList.remove("sgi-pattern-preview");
-    panePreview.clear();
+    gridPreview.clear();
     cachedFit = null;
     lastGridHover = null;
   }
@@ -330,14 +318,30 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
   }
   function exactGridDrop(pickup, current, item, container) {
     return pickup?.exactGridDrop || (current.rootStorage?.item.id === container
-      && pickup?.actor.uuid === actor.uuid && !current.placements.has(item.id));
+      && pickup?.actor?.uuid === actor.uuid && !current.placements.has(item.id));
   }
   dropRoot.addEventListener("dragover", event => {
-    const pickup = activePickup(event);
+    const pickup = previewPickup(event);
     const tile = getTile(event);
     const other = getItem(tile);
+    const source = pickup?.item;
+    const fromLoot = source?.sgiLoot;
+    const differentActor = pickup?.actor?.uuid !== actor.uuid;
+    const item = source && differentActor && state.items.has(source.id) ? externalPreview(pickup) : source;
+    if (fromLoot && other) {
+      event.preventDefault();
+      event.stopPropagation();
+      highlight(tile, other);
+      const surface = tile.closest("[data-sgi-grid]");
+      const position = state.placements.get(other.id);
+      if (surface && position?.kind === "grid") {
+        const fitted = previewGridSwap(state, item, other, position, pickup.rotated);
+        gridPreview.show(surface, item, fitted ?? {...position, rotated: pickup.rotated}, !fitted);
+      }
+      return;
+    }
     const combat = game.modules.get("swade-better-combat")?.api;
-    if (pickup && other && hoverFit(pickup.item, false, tile, () =>
+    if (source && !fromLoot && other && hoverFit(source, false, tile, () =>
       combat?.isMagazineShotDrop?.(other, pickup.item) || combat?.isAmmunitionDrop?.(other, pickup.item)
       || combat?.canDropAttachment?.(other, pickup.item))) {
       event.preventDefault();
@@ -346,28 +350,28 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       return;
     }
     let swap;
-    if (pickup && other && pickup.item !== other) {
+    if (source && !fromLoot && other && source !== other && !tile.closest("[data-sgi-list-location]")) {
       let previews = swapsByPickup.get(pickup);
       if (!previews) swapsByPickup.set(pickup, previews = new Map());
       const key = `${other.id}:${pickup.rotated}`;
       if (!previews.has(key)) previews.set(key, previewSwap(actor, pickup.item, other, pickup.rotated));
       swap = previews.get(key);
     }
-    const surface = swap ? tile : dropSurface(event.target, pickup?.actor.uuid === actor.uuid ? pickup.item.id : undefined);
+    const surface = swap ? tile : dropSurface(event.target, pickup?.actor?.uuid === actor.uuid ? pickup.item.id : undefined);
     if (!surface || !event.dataTransfer?.types.includes("text/plain")) {
       clear();
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    const point = pickup && surface.dataset.sgiGrid ? cellAt(event, surface, pickup) : null;
     highlight(surface, surface === tile ? other : undefined);
-    if (!pickup || swap) return;
+    if (!item) return;
     const {rotated, offset} = pickup;
-    // Embedded item IDs can be identical on two actors. The hover candidate
-    // must not be allowed to pass through an unrelated destination item.
-    const duplicateId = pickup.actor.uuid !== actor.uuid && state.items.has(pickup.item.id);
-    const item = duplicateId ? externalPreview(pickup) : pickup.item;
+    if (swap) {
+      const grid = tile.closest("[data-sgi-grid]");
+      if (grid && swap.kind === "grid") gridPreview.show(grid, item, swap, false);
+      return;
+    }
     const nested = surface.dataset.sgiStowIn;
     if (nested) {
       const fit = hoverFit(item, rotated, nested, () => findSpace(state, item, rotated, nested));
@@ -380,67 +384,21 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       surface.classList.toggle("sgi-drop-invalid", !!error);
       return;
     }
-    if (!point) return;
+    if (!surface.dataset.sgiGrid) return;
+    const point = cellAt(event, surface, pickup);
     const atPointer = gridTarget(surface, point, item, rotated, offset);
     if (lastGridHover?.item === item && lastGridHover.rotated === rotated
       && lastGridHover.x === atPointer.x && lastGridHover.y === atPointer.y) return;
     lastGridHover = {item, rotated, x: atPointer.x, y: atPointer.y};
     const grid = state.grids.get(atPointer.container);
     let placement = atPointer;
-    if (!exactGridDrop(pickup, state, item, atPointer.container)) {
-      const position = grid.pattern ? `${atPointer.x}:${atPointer.y}` : "";
+    if (!fromLoot && !exactGridDrop(pickup, state, item, atPointer.container)) {
+      const position = grid?.pattern ? `${atPointer.x}:${atPointer.y}` : "";
       placement = hoverFit(item, rotated, position, () => gridDrop(state, item, atPointer));
     }
-    const error = !placement || gridError(state, item, placement);
-    const target = placement ?? atPointer;
-    surface.classList.toggle("sgi-drop-invalid", !!error);
-    const shape = itemShape(settings(item), target.rotated);
-    const {width, height} = shape;
-    if (surface.classList.contains("sgi-pattern-grid")) {
-      let cells = patternCells.get(surface);
-      if (!cells) {
-        cells = new Map();
-        for (const cell of surface.querySelectorAll(".sgi-pattern-cell")) {
-          cells.set(cellKey(Number(cell.dataset.sgiCellX), Number(cell.dataset.sgiCellY)), cell);
-        }
-        patternCells.set(surface, cells);
-      }
-      const next = new Set();
-      for (let i = 0; i < (shape.runs?.length ?? height); i++) {
-        const run = shape.runs?.[i];
-        const y = target.y + (run?.y ?? i);
-        if (y < 0 || y >= grid.height) continue;
-        const left = target.x + (run?.x ?? 0);
-        const right = Math.min(left + (run?.length ?? width), grid.width);
-        for (let x = Math.max(0, left); x < right; x++) {
-          const cell = cells.get(cellKey(x, y));
-          if (!cell) continue;
-          if (!panePreview.has(cell)) cell.classList.add("sgi-pattern-preview");
-          next.add(cell);
-        }
-      }
-      for (const cell of panePreview) {
-        if (!next.has(cell)) cell.classList.remove("sgi-pattern-preview");
-      }
-      panePreview = next;
-      return;
-    }
-    if (!preview?.isConnected) {
-      preview = node(layout.ownerDocument, "span", "sgi-placement-preview");
-      surface.append(preview);
-      previewShape = null;
-    }
-    preview.style.setProperty("--sgi-preview-x", target.x - Number(surface.dataset.sgiGridLeft));
-    preview.style.setProperty("--sgi-preview-y", target.y - Number(surface.dataset.sgiGridTop));
-    if (previewShape?.width !== width || previewShape.height !== height || previewShape.runs !== shape.runs) {
-      previewShape = shape;
-      preview.style.setProperty("--sgi-preview-width", width);
-      preview.style.setProperty("--sgi-preview-height", height);
-      clipItemShape(preview, shape);
-      if (shape.runs) preview.style.setProperty("--sgi-preview-outline", footprintOutlineMasks(shape).thick);
-      else preview.style.removeProperty("--sgi-preview-outline");
-      preview.classList.toggle("sgi-shaped-preview", !!shape.runs);
-    }
+    // Loot snapshots contain geometry but leave item permissions and capacity checks to the GM.
+    const invalid = !placement || (fromLoot ? !replacementFits(state, item, null, placement) : !!gridError(state, item, placement));
+    gridPreview.show(surface, item, placement ?? atPointer, invalid);
   }, {signal: drops.signal});
 
   function externalPreview(pickup) {
@@ -462,6 +420,22 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
     if (!pickup && data.type !== "Item") return;
     event.preventDefault();
     event.stopPropagation();
+    const loot = pickup?.item.sgiLoot ?? data?.sgiLoot;
+    if (loot) {
+      const exchange = getItem(getTile(event));
+      const surface = dropSurface(event.target);
+      const {sgiGrid, sgiSlot, sgiContainerList, sgiStowIn} = surface.dataset;
+      const rotated = pickup?.rotated ?? data?.sgiRotation;
+      let drop;
+      if (exchange) drop = {other: exchange.id};
+      else if (sgiGrid && pickup) drop = gridTarget(surface, cellAt(event, surface, pickup), pickup.item, rotated, pickup.offset);
+      else if (sgiSlot) drop = {kind: "slot", slot: sgiSlot};
+      else if (sgiGrid || sgiContainerList || sgiStowIn) drop = {kind: "container", container: sgiGrid ?? sgiContainerList ?? sgiStowIn};
+      else if (surface.hasAttribute("data-sgi-store")) drop = {kind: "stored"};
+      else if (surface.hasAttribute("data-sgi-intake")) drop = {kind: "loose"};
+      void dropLootItem(loot, actor, drop, rotated).catch(warn);
+      return;
+    }
     if (!pickup && Hooks.call("dropActorSheetData", actor, app, {...data, sgiPlacement: true}) === false) return;
     void (async () => {
       const ownedPickup = pickup && (pickup.layout === layout || pickup.actor === actor || pickup.actor.uuid === actor.uuid);
@@ -469,6 +443,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
         : pickup?.item ?? await CONFIG.Item.documentClass.fromDropData(data);
       if (!item || !isGear(item)) throw new Error(sbsI18n("swade-grid-inventory.UI.Onlyinventoryitemscanbedropped_2c261744f0"));
       const local = Boolean(ownedPickup || belongsTo(actor, item));
+      const droppedRotation = pickup?.rotated ?? data?.sgiRotation;
       const listed = event.target.closest("[data-sgi-list-location]");
       const exchange = getItem(getTile(event));
       const combat = game.modules.get("swade-better-combat")?.api;
@@ -494,7 +469,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
         }
       }
       if (exchange && !listed) {
-        const swapped = await place(item, onPlanned => trySwap(actor, item, exchange, pickup?.rotated, onPlanned), pickup?.tile);
+        const swapped = await place(item, onPlanned => trySwap(actor, item, exchange, droppedRotation, onPlanned), pickup?.tile);
         if (swapped) return;
       }
       const surface = dropSurface(event.target, local ? item.id : undefined);
@@ -508,7 +483,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
       }
       if (local && surface.hasAttribute("data-sgi-intake") && !state.stored.has(item.id) && !state.placements.has(item.id)) return;
       const destination = (current, candidate) => {
-        const rotated = pickup?.rotated ?? rotation(current, candidate);
+        const rotated = droppedRotation ?? rotation(current, candidate);
         const slot = surface.dataset.sgiSlot;
         if (slot) return equipmentPlacement(candidate, slot, rotated, local ? current.placements.get(candidate.id) : undefined);
         const list = surface.dataset.sgiContainerList;
@@ -521,7 +496,7 @@ export function bindInventory(layout, app, actor, state, editable, {partyStorage
         }
         if (point) {
           const requested = gridTarget(surface, point, candidate, rotated, pickup?.offset);
-          const fitted = exactGridDrop(pickup, current, candidate, requested) ? requested : gridDrop(current, candidate, requested);
+          const fitted = exactGridDrop(pickup, current, candidate, requested.container) ? requested : gridDrop(current, candidate, requested);
           if (!fitted) throw new Error(fallbackError(current, candidate, requested.container));
           return fitted;
         }

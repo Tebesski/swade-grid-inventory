@@ -1,4 +1,4 @@
-import {dimensions, settings, usesExactGridDrop} from "./model.mjs";
+import {dimensions, isGear, settings, usesExactGridDrop} from "./model.mjs";
 import {setArtworkFill} from "./artwork-fit.mjs";
 import {rotation} from "./actions.mjs";
 import {CELL} from "./board.mjs";
@@ -6,6 +6,7 @@ import {playSound} from "./sounds.mjs";
 import {quarterTurns, renderItemRotation, turnItem} from "./item-shape.mjs";
 
 const drags = new WeakMap();
+const nativeDrags = new WeakMap();
 const PICKUP_SCALE = 1.16;
 const PICKUP_HOLD_MS = 180;
 export const DROP_TARGETS = "[data-sgi-slot], [data-sgi-grid], [data-sgi-stow-in], [data-sgi-container-list], [data-sgi-intake], [data-sgi-store], [data-sgi-retrieve]";
@@ -13,6 +14,32 @@ export const DROP_TARGETS = "[data-sgi-slot], [data-sgi-grid], [data-sgi-stow-in
 export function activePickup(event) {
   const drag = drags.get(event.target.ownerDocument);
   return drag?.transfer === event.dataTransfer ? drag : undefined;
+}
+
+export function previewPickup(event) {
+  return activePickup(event) ?? nativeDrags.get(event.target.ownerDocument);
+}
+
+export function installNativeDragPreview(doc = document) {
+  const read = event => {
+    const data = foundry.applications.ux.TextEditor.implementation.getDragEventData(event);
+    if (data.type !== "Item" || !data.uuid || nativeDrags.has(doc)) return;
+    const pickup = {native: true, offset: {x: 0, y: 0}};
+    nativeDrags.set(doc, pickup);
+    // Resolve the document once. Compendium index entries do not carry item footprints.
+    void CONFIG.Item.documentClass.fromDropData(data).then(item => {
+      if (nativeDrags.get(doc) !== pickup || !item || !isGear(item)) return;
+      Object.assign(pickup, {item, actor: item.actor, rotated: turnItem(data.sgiRotation ?? rotation(null, item))});
+    }).catch(() => {});
+  };
+  doc.addEventListener("dragstart", event => {
+    nativeDrags.delete(doc);
+    // Foundry stops dragstart from bubbling after setting the payload on the draggable row.
+    event.target.closest?.('[draggable="true"]')?.addEventListener("dragstart", read, {once: true});
+  }, {capture: true});
+  doc.addEventListener("dragstart", read);
+  doc.addEventListener("dragend", () => nativeDrags.delete(doc), {capture: true});
+  doc.addEventListener("drop", () => nativeDrags.delete(doc), {capture: true});
 }
 
 export function cellAt(event, surface, pickup) {
@@ -39,7 +66,7 @@ export function cellAt(event, surface, pickup) {
   };
 }
 
-export function installPickup(layout, getItem, state, actor) {
+export function installPickup(layout, getItem, state, actor, {onGrab = item => playSound(item, "drag")} = {}) {
   const doc = layout.ownerDocument;
   const win = doc.defaultView;
   let cancel;
@@ -101,7 +128,7 @@ export function installPickup(layout, getItem, state, actor) {
       send("dragover", target);
     }
     function autoScroll(target) {
-      const viewport = target?.closest(".sgi-board-viewport, .sgi-container-interior .sgi-container-list");
+      const viewport = target?.closest(".sgi-board-viewport, .sgi-container-interior .sgi-container-list, .sgi-loot-rows");
       const tab = target?.closest(".sgi-inventory-tab");
       const speed = (value, low, high) => {
         const edge = 25;
@@ -158,7 +185,7 @@ export function installPickup(layout, getItem, state, actor) {
       doc.documentElement.classList.add("sgi-pointer-grab");
       tile.classList.add("sgi-dragging");
       game.tooltip.deactivate();
-      void playSound(item, "drag");
+      void onGrab(item);
       paint();
     }
     function begin() {
@@ -180,10 +207,13 @@ export function installPickup(layout, getItem, state, actor) {
       doc.documentElement.classList.remove("sgi-pointer-grab");
       if (dragging && drop) {
         const destination = doc.elementFromPoint(pointer.clientX, pointer.clientY);
-        if (destination?.closest(".sgi-layout, .sgi-container-tab")) {
+        if (destination?.closest("[data-sgi-loot-drop]")) {
+          send("drop", destination);
+        } else if (destination?.closest(".sgi-layout, .sgi-container-tab")) {
           if (destination.closest(DROP_TARGETS)) send("sgi-inventory-drop", destination);
         } else if (destination && !layout.closest(".application")?.contains(destination)) {
-          pickup.transfer.setData("text/plain", JSON.stringify({...item.toDragData(), sgiRotation: pickup.rotated}));
+          pickup.transfer.setData("text/plain", JSON.stringify({...item.toDragData(), sgiRotation: pickup.rotated,
+            sgiDropPoint: {x: pointer.clientX, y: pointer.clientY}}));
           send("drop", destination);
         }
       }

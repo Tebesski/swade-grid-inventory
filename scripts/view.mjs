@@ -22,6 +22,7 @@ const selectedTabs = new WeakMap();
 const searchQueries = new WeakMap();
 const carriedScroll = new WeakMap();
 const boardColumns = new WeakMap();
+const boardLayouts = new WeakMap();
 const bindings = new WeakMap();
 const patternTemplates = new WeakMap();
 const pendingScroll = new WeakMap();
@@ -222,13 +223,14 @@ function tile(doc, item, state, editable, variant, region, iconsOnly = false, in
   control.dataset.sgiItem = item.id;
   control.dataset.sgiItemUuid = item.uuid;
   if (editable) control.dataset.sgiDraggable = "";
-  const containerName = insideContainerSheet ? undefined : state.grids.get(place?.container)?.item.name;
   // Give Foundry's capture listener a tooltip target before generating the details.
   control.dataset.tooltipText = item.name;
   control.addEventListener("pointerenter", () => {
     const current = item.actor?.items.get(item.id) ?? item;
-    const live = current !== item && current.actor ? inventory(current.actor) : state;
-    const html = itemTooltip(current, doc, turned, containerName, loadLabel(live, current), live);
+    const live = current.actor ? inventory(current.actor) : state;
+    const placed = live.placements.get(current.id);
+    const container = insideContainerSheet ? undefined : live.grids.get(placed?.container)?.item.name;
+    const html = itemTooltip(current, doc, rotation(live, current), container, loadLabel(live, current), live);
     if (html === control.dataset.tooltipHtml) return;
     control.dataset.tooltipHtml = html;
     if (game.tooltip.element === control) game.tooltip.activate(control);
@@ -770,13 +772,19 @@ function observeBoard(layout, state, app, onArrange) {
   const regions = [...board.children];
   if (regions.length === 1) return null;
   const grids = regions.map(region => displayedShape(state.grids.get(region.dataset.sgiGrid)));
+  const shapeKey = JSON.stringify(grids);
   let lastColumns;
   const arrange = columns => {
     if (lastColumns === columns) return;
     lastColumns = columns;
-    packGrids(grids, columns).forEach(({x, y, width, height}, index) => {
-      regions[index].style.gridArea = `${y + 1} / ${x + 1} / span ${height} / span ${width}`;
-    });
+    let layout = boardLayouts.get(app);
+    if (!layout || layout.columns !== columns || layout.shapeKey !== shapeKey) {
+      const positions = packGrids(grids, columns).map(({x, y, width, height}) =>
+        `${y + 1} / ${x + 1} / span ${height} / span ${width}`);
+      layout = {columns, shapeKey, positions};
+      boardLayouts.set(app, layout);
+    }
+    for (const [index, region] of regions.entries()) region.style.gridArea = layout.positions[index];
   };
   // Apply the last measured width while detached. On the first mount, use the
   // widest section until ResizeObserver supplies the actual viewport width.

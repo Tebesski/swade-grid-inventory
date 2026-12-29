@@ -1,5 +1,5 @@
-import {ID, LOOT} from "./model.mjs";
-import {t} from "./i18n.mjs";
+import {ID, LOOT, LOOT_ROOT, isGear, replacementFits} from "./model.mjs";
+import {a, t} from "./i18n.mjs";
 import {warn} from "./actions.mjs";
 import {node, renderGridSurface} from "./view.mjs";
 import {CELL} from "./board.mjs";
@@ -9,6 +9,8 @@ import {setArtworkFill} from "./artwork-fit.mjs";
 import {playFileSound, preloadSounds} from "./sounds.mjs";
 import {adjacentTokens, isLootLocked, isLootToken, lootAudio, LOOT_SOUND_DEFAULTS, LOOT_SOUND_EVENTS} from "./loot-model.mjs";
 import {installLootArtwork, refreshLootArtwork, setLootWindowArtwork} from "./loot-artwork.mjs";
+import {activePickup, cellAt, installPickup, previewPickup} from "./drag.mjs";
+import {createGridPreview, gridTarget, lootGridOccupancy, previewGridSwap} from "./grid-preview.mjs";
 import {installLootService, lootRequest, onLootChanged} from "./loot-service.mjs";
 
 const windows = new Map();
@@ -37,6 +39,7 @@ function syncLootTiles(current, incoming) {
     const key = tileKeys.get(candidate);
     if (key === undefined) continue;
     const tile = existing.get(key);
+    if (tile && candidate.dataset.sgiLootRow !== undefined) tile.dataset.sgiLootRow = candidate.dataset.sgiLootRow;
     if (tile && candidate.classList.contains("sgi-loot-hidden")) {
       tile.classList.toggle("sgi-loot-searching", candidate.classList.contains("sgi-loot-searching"));
       tile.setAttribute("aria-label", candidate.getAttribute("aria-label"));
@@ -56,28 +59,6 @@ function queueRefresh(app) {
     }
     void app.refresh().catch(error => app.fail(error));
   }, 100);
-}
-
-export async function chooseLootQuantity(item) {
-  if (!(item.quantity > 1)) return 1;
-  const maximum = Math.floor(item.quantity);
-  const initial = Math.ceil(maximum / 2);
-  const amount = await DialogV2.wait({
-    classes: ["sbs-standard-swade-sheet"], window: {title: `Take ${item.name}`}, position: {width: 320},
-    content: `<div class="sgi-loot-amount"><input type="range" name="slider" aria-label="Quantity" min="1" max="${maximum}" step="1" value="${initial}"><input type="number" name="amount" aria-label="Quantity to take" min="1" max="${maximum}" step="1" value="${initial}" required></div>`,
-    render: (_event, dialog) => {
-      const slider = dialog.element.querySelector('[name="slider"]');
-      const input = dialog.element.querySelector('[name="amount"]');
-      slider.addEventListener("input", () => { input.value = slider.value; });
-      input.addEventListener("input", () => { if (input.validity.valid) slider.value = input.value; });
-    },
-    buttons: [
-      {action: "take", label: "Take", default: true, callback: (_event, button) =>
-        button.form.reportValidity() ? button.form.elements.amount.valueAsNumber : null},
-      {action: "cancel", label: "Cancel", callback: () => null}
-    ], rejectClose: false
-  });
-  return Number.isSafeInteger(amount) && amount >= 1 && amount <= maximum ? amount : null;
 }
 
 export function playerLooter(token) {
@@ -128,16 +109,23 @@ class LootWindow extends ApplicationV2 {
   }
 
   async updateSearch(action, item, options) {
-    this.data = await this.request(action, item, options);
+    const next = await this.request(action, item, {...options, frame: this.data?.frame});
+    if (next.patches) {
+      next.items = this.data.items.slice();
+      for (const {index, item} of next.patches) next.items[index] = item;
+    }
+    this.data = next;
     this.searchDeadline = performance.now() + this.data.remaining;
     if (!this.closed && action === "open") preloadLootAudio(this.data.sounds);
   }
 
   async _renderHTML() {
     const doc = document;
-    this.revealSounds = this.data.items.filter(item => !item.hidden && !this.revealed.has(item.id) && item.revealSound)
+    const changed = this.data.patches?.map(({item}) => item) ?? this.data.items;
+    this.revealSounds = changed.filter(item => !item.hidden && !this.revealed.has(item.id) && item.revealSound)
       .map(item => item.revealSound);
     const body = node(doc, "section", "sgi-loot-body");
+    body.dataset.sgiLootDrop = "";
     if (this.data.pending) {
       const status = node(doc, "p", "sgi-loot-status", "Looting...");
       status.setAttribute("role", "status");
@@ -155,11 +143,15 @@ class LootWindow extends ApplicationV2 {
       progress.append(node(doc, "span"));
       body.append(progress);
     }
-    if (this.data.grid) body.append(this.renderLootGrid(doc));
-    const listed = this.data.grid ? this.data.items.filter(item => !item.footprint) : this.data.items;
-    if (listed.length || !this.data.items.length) body.append(this.renderRows(doc, listed));
-    this.revealed = new Set(this.data.items.filter(item => !item.hidden).map(item => item.id));
+    if (!this.data.patches) this.appendLootContents(body);
     return body;
+  }
+
+  appendLootContents(body) {
+    const doc = body.ownerDocument;
+    if (this.data.grid) body.append(this.renderLootGrid(doc));
+    const showRows = !this.data.grid || !this.data.items.length || this.data.items.some(item => !item.footprint);
+    if (showRows) body.append(this.renderRows(doc));
   }
 
   hiddenItem(doc, item, tag = "li") {
@@ -170,7 +162,7 @@ class LootWindow extends ApplicationV2 {
   }
 
   itemImage(doc, item, grid) {
-    const image = node(doc, "img", grid ? "sgi-item-art" : "");
+    const image = node(doc, "img", "sgi-item-art");
     image.src = item.img || "icons/svg/item-bag.svg";
     image.alt = "";
     image.draggable = false;
@@ -189,65 +181,63 @@ class LootWindow extends ApplicationV2 {
     return open;
   }
 
-  takeControl(doc, item) {
-    const take = node(doc, "button", "icon fa-solid fa-hand sgi-loot-take");
-    take.type = "button";
-    take.setAttribute("aria-label", `Take ${item.name}`);
-    take.dataset.tooltipText = "Take item";
-    take.disabled = !this.looter;
-    take.addEventListener("click", () => void this.take(item).catch(warn));
-    return take;
-  }
-
   renderLootGrid(doc) {
     const viewport = node(doc, "div", "sgi-board-viewport sgi-loot-grid-viewport");
     const board = node(doc, "div", "sgi-board");
     board.style.setProperty("--sgi-cell", `${CELL}px`);
-    const grid = {...this.data.grid, item: {id: this.container, name: this.data.name}};
+    const grid = {...this.data.grid, item: {id: this.container ?? LOOT_ROOT, name: this.data.name}};
     viewport.dataset.sgiLootGrid = JSON.stringify(grid);
     const region = displayedShape(grid);
     const surface = renderGridSurface(doc, grid, region);
-    for (const item of this.data.items) {
-      if (!item.footprint) continue;
-      const {x, y, width, height, rotated} = item.footprint;
-      const tile = item.hidden ? this.hiddenItem(doc, item, "div") : node(doc, "div");
-      tile.classList.add("sgi-item", "sgi-item-grid", "sgi-loot-grid-item");
-      tile.style.gridArea = `${y - region.y + 1} / ${x - region.x + 1} / span ${height} / span ${width}`;
-      if (item.footprint.runs) clipItemShape(tile, item.footprint);
-      renderItemRotation(tile, rotated);
-      if (item.hidden) {
-        const image = this.itemImage(doc, item, true);
-        image.classList.add("sgi-loot-hatched-art");
-        tile.append(image);
-        tileKeys.set(tile, JSON.stringify([item.footprint, item.img, item.fillImage]));
-      } else {
-        tileKeys.set(tile, this.revealedKey(item));
-        if (!this.revealed.has(item.id)) tile.classList.add("sgi-loot-row-new");
-        tile.append(this.openControl(doc, item, true), this.takeControl(doc, item));
-        if (item.quantity > 1) tile.append(node(doc, "span", "sgi-qty", `×${item.quantity}`));
-      }
-      surface.append(tile);
+    for (const [index, item] of this.data.items.entries()) {
+      if (item.footprint) surface.append(this.renderLootGridTile(doc, item, index, region));
     }
     board.append(surface);
     viewport.append(board);
     return viewport;
   }
 
-  renderRows(doc, items) {
-    const rows = node(doc, "ol", "sgi-loot-rows");
-    for (const item of items) {
-      if (item.hidden) {
-        const row = this.hiddenItem(doc, item);
-        tileKeys.set(row, item.row);
-        rows.append(row);
-        continue;
-      }
-      const row = node(doc, "li", "sgi-loot-row");
-      tileKeys.set(row, this.revealedKey(item));
+  renderLootGridTile(doc, item, index, region) {
+    const {x, y, width, height, rotated} = item.footprint;
+    const tile = item.hidden ? this.hiddenItem(doc, item, "div") : node(doc, "div");
+    tile.dataset.sgiLootRow = index;
+    tile.classList.add("sgi-item", "sgi-item-grid", "sgi-loot-grid-item");
+    tile.style.gridArea = `${y - region.y + 1} / ${x - region.x + 1} / span ${height} / span ${width}`;
+    if (item.footprint.runs) clipItemShape(tile, item.footprint);
+    renderItemRotation(tile, rotated);
+    if (item.hidden) {
+      const image = this.itemImage(doc, item, true);
+      image.classList.add("sgi-loot-hatched-art");
+      tile.append(image);
+      tileKeys.set(tile, JSON.stringify([item.footprint, item.img, item.fillImage]));
+    } else {
+      tileKeys.set(tile, this.revealedKey(item));
+      if (!this.revealed.has(item.id)) tile.classList.add("sgi-loot-row-new");
+      tile.dataset.sgiLootItem = item.id;
+      tile.dataset.sgiDraggable = "";
+      tile.append(this.openControl(doc, item, true));
+      if (item.quantity > 1) tile.append(node(doc, "span", "sgi-qty", `×${item.quantity}`));
+    }
+    return tile;
+  }
+
+  renderLootRow(doc, item, index) {
+    const row = item.hidden ? this.hiddenItem(doc, item) : node(doc, "li", "sgi-loot-row");
+    row.dataset.sgiLootRow = index;
+    tileKeys.set(row, item.hidden ? item.row : this.revealedKey(item));
+    if (!item.hidden) {
+      row.dataset.sgiLootItem = item.id;
+      row.dataset.sgiDraggable = "";
       if (!this.revealed.has(item.id)) row.classList.add("sgi-loot-row-new");
-      row.append(this.openControl(doc, item));
-      row.append(node(doc, "span", "sgi-loot-quantity", `×${item.quantity}`), this.takeControl(doc, item));
-      rows.append(row);
+      row.append(this.openControl(doc, item), node(doc, "span", "sgi-loot-quantity", `×${item.quantity}`));
+    }
+    return row;
+  }
+
+  renderRows(doc) {
+    const rows = node(doc, "ol", "sgi-loot-rows");
+    for (const [index, item] of this.data.items.entries()) {
+      if (!this.data.grid || !item.footprint) rows.append(this.renderLootRow(doc, item, index));
     }
     if (!this.data.items.length) {
       const empty = node(doc, "li", "hint", "No loot remaining.");
@@ -263,6 +253,8 @@ class LootWindow extends ApplicationV2 {
 
   _replaceHTML(result, content) {
     const body = content.querySelector(".sgi-loot-body");
+    if (this.data.patches && body && this.patchLootContents(body, result)) return;
+    if (this.data.patches) this.appendLootContents(result);
     if (!body) {
       content.replaceChildren(result);
       return;
@@ -287,8 +279,35 @@ class LootWindow extends ApplicationV2 {
     if (scroll && replacementViewport) replacementViewport.scrollTo(...scroll);
   }
 
+  patchLootContents(body, result) {
+    const updates = this.data.patches.map(({index, item}) => ({index, item,
+      tile: body.querySelector(`[data-sgi-loot-row="${index}"]`)}));
+    if (updates.some(({tile}) => !tile)) return false;
+    const grid = body.querySelector(".sgi-loot-grid-viewport .sgi-grid");
+    for (const {index, item, tile} of updates) {
+      if (item.hidden) {
+        tile.classList.toggle("sgi-loot-searching", item.searching);
+        tile.setAttribute("aria-label", item.searching ? "Searching for an item" : "Unsearched item");
+        continue;
+      }
+      const doc = body.ownerDocument;
+      const next = item.footprint && grid ? this.renderLootGridTile(doc, item, index, {
+        x: Number(grid.dataset.sgiGridLeft), y: Number(grid.dataset.sgiGridTop)
+      }) : this.renderLootRow(doc, item, index);
+      tile.replaceWith(next);
+    }
+    const inventory = [...body.children].filter(child => child.matches(".sgi-loot-grid-viewport, .sgi-loot-rows"));
+    syncChildren(body, [...result.children, ...inventory]);
+    return true;
+  }
+
   _onRender(context, options) {
     super._onRender(context, options);
+    this.bindLootDrops();
+    if (this.data.patches) {
+      for (const {item} of this.data.patches) if (!item.hidden) this.revealed.add(item.id);
+    } else this.revealed = new Set(this.data.items.filter(item => !item.hidden).map(item => item.id));
+    delete this.data.patches;
     for (const path of this.revealSounds ?? []) void playFileSound(path, {signal: this.#audio.signal});
     this.revealSounds = [];
     if (game.user.isGM && !this.element.querySelector(".sgi-loot-actor")) {
@@ -327,7 +346,7 @@ class LootWindow extends ApplicationV2 {
     if (item.container) return openLoot(this.token, item, this.looter);
     const detail = await this.request("describe", item.id);
     await DialogV2.wait({
-      classes: ["sbs-standard-swade-sheet"], window: {title: detail.name}, position: {width: 380},
+      classes: ["sbs-standard-swade-sheet", "sgi-loot-description"], window: {title: detail.name}, position: {width: 380},
       content: detail.description || "<p>No description.</p>",
       buttons: [{action: "close", label: "Close"}], rejectClose: false
     });
@@ -381,18 +400,102 @@ class LootWindow extends ApplicationV2 {
     }
   }
 
-  async take(item) {
-    if (this.closed || this.busy) return;
-    this.busy = true;
-    try {
-      const quantity = await chooseLootQuantity(item);
-      if (quantity == null || this.closed) return;
-      await this.updateSearch("take", item.id, {quantity});
-      if (!this.closed) await this.render();
-    } finally {
-      this.busy = false;
-      this.schedule();
+  bindLootDrops() {
+    const container = this.container ?? LOOT_ROOT;
+    if (!this.pickupState) {
+      this.pickupState = {placements: new Map(), grids: new Map()};
+      this.pickupItems = new Map();
     }
+    const state = this.pickupState;
+    state.grids.set(container, {list: !this.data.grid});
+    const patches = this.data.patches;
+    if (!patches) {
+      state.placements.clear();
+      this.pickupItems.clear();
+      this.gridRevision = this.data;
+    }
+    const updated = patches?.map(({item}) => item) ?? this.data.items;
+    for (const item of updated) {
+      if (item.hidden) continue;
+      state.placements.set(item.id, item.footprint ? {kind: "grid", container, ...item.footprint} : {rotated: item.rotated});
+      const sgiLoot = {token: this.token.uuid, looter: this.looter?.uuid, container: this.container,
+        item: item.id, quantity: item.quantity, name: item.name, wholeStack: item.wholeStack};
+      this.pickupItems.set(item.id, {...item, sgiLoot, flags: {[ID]: {item: item.size}},
+        toDragData: () => ({type: "Item", sgiLoot})});
+    }
+    const root = this.element;
+    root.toggleAttribute("data-sgi-loot-drop", !this.data.grid);
+    if (this.dropEvents) return;
+    this.dropEvents = new AbortController();
+    const {signal} = this.dropEvents;
+    this.cancelPickup = installPickup(root, tile => this.pickupItems.get(tile.dataset.sgiLootItem), state, this.token.actor, {
+      onGrab: item => {
+        preloadSounds([item.revealSound, item.equipSound]);
+        return playFileSound(item.pickupSound);
+      }
+    });
+    let highlighted;
+    let previewData, occupancy;
+    const preview = createGridPreview();
+    const clear = () => {
+      highlighted?.classList.remove("sgi-loot-drop-active");
+      highlighted = null;
+      preview.clear();
+    };
+    root.addEventListener("dragover", event => {
+      const zone = event.target.closest("[data-sgi-loot-drop]");
+      if (!zone || event.target.closest(".sgi-loot-hidden") || !event.dataTransfer?.types.includes("text/plain")) return clear();
+      event.preventDefault();
+      event.stopPropagation();
+      const target = event.target.closest("[data-sgi-loot-item], .sgi-grid") ?? (this.data.grid ? zone : root);
+      if (highlighted !== target) {
+        clear();
+        highlighted = target;
+        highlighted.classList.add("sgi-loot-drop-active");
+      }
+      const surface = event.target.closest("[data-sgi-grid]");
+      const pickup = previewPickup(event);
+      if (!surface || !pickup?.item) return;
+      const {item, rotated, offset} = pickup;
+      if (previewData !== this.gridRevision) {
+        previewData = this.gridRevision;
+        occupancy = lootGridOccupancy(container, this.data.grid, this.data.items);
+      }
+      // An embedded ID from another inventory can coincide with an item in this loot.
+      const local = pickup.actor?.uuid === this.token.actor?.uuid;
+      const candidate = local ? item : (pickup.lootPreviewItem ??= {id: Symbol(), flags: item.flags});
+      const other = this.pickupItems.get(target.dataset.sgiLootItem);
+      const replaced = other && (!local || other.id !== item.id) ? other : null;
+      const position = replaced && state.placements.get(replaced.id);
+      const point = cellAt(event, surface, pickup);
+      const requested = gridTarget(surface, point, item, rotated, offset);
+      const fitted = position ? previewGridSwap(occupancy, candidate, replaced, position, rotated) : requested;
+      preview.show(surface, item, fitted ?? {...position, rotated},
+        !fitted || !replacementFits(occupancy, candidate, replaced, fitted));
+    }, {signal});
+    root.addEventListener("dragleave", event => { if (!highlighted?.contains(event.relatedTarget)) clear(); }, {signal});
+    root.addEventListener("drop", event => {
+      clear();
+      if (!event.target.closest("[data-sgi-loot-drop]")) return;
+      const pickup = activePickup(event);
+      const data = pickup?.item.toDragData() ?? foundry.applications.ux.TextEditor.implementation.getDragEventData(event);
+      if (data.type !== "Item") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.target.closest(".sgi-loot-hidden")) return;
+      const source = data.sgiLoot;
+      if (source && source.token !== this.token.uuid) return warn("Move the item to your inventory before transferring it to other loot.");
+      const other = event.target.closest("[data-sgi-loot-item]")?.dataset.sgiLootItem;
+      const surface = event.target.closest("[data-sgi-grid]");
+      const rotated = pickup?.rotated ?? data.sgiRotation;
+      const drop = {kind: "container", ...(other !== source?.item && {other})};
+      if (surface) {
+        const point = cellAt(event, surface, pickup);
+        Object.assign(drop, gridTarget(surface, point, pickup?.item ?? {}, rotated, pickup?.offset));
+      }
+      void this.request("deposit", source?.item ?? data.uuid, {drop, rotation: rotated,
+        fromLoot: !!source, sourceContainer: source?.container}).then(() => queueRefresh(this)).catch(warn);
+    }, {signal});
   }
 
   async refresh() {
@@ -415,6 +518,8 @@ class LootWindow extends ApplicationV2 {
 
   _onClose(options) {
     this.closed = true;
+    this.cancelPickup?.();
+    this.dropEvents?.abort();
     this.#audio.abort();
     clearTimeout(this.timer);
     clearTimeout(this.refreshTimer);
@@ -423,7 +528,7 @@ class LootWindow extends ApplicationV2 {
     setLootWindowArtwork(this.token, this, false);
     this.token.object?.renderFlags.set({refreshState: true});
     void this.request("pause").catch(() => {});
-    void playFileSound(this.data?.sounds.close);
+    if (this.data) void playFileSound(lootAudio(this.token).close);
     return super._onClose(options);
   }
 }
@@ -459,10 +564,17 @@ export async function openLoot(token, container = null, character = null) {
 
 const lootSoundLabels = {open: "OpenSound", close: "CloseSound", search: "SearchSound"};
 
-export function lootSoundFields(sounds = {}) {
+export function lootSoundFields(sounds = {}, muted) {
   const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
-  return LOOT_SOUND_EVENTS.map(key =>
-    `<div class="form-group"><label for="sgi-loot-sound-${key}">${t(`swade-grid-inventory.Loot.${lootSoundLabels[key]}`)}</label><div class="form-fields"><file-picker id="sgi-loot-sound-${key}" name="${key}" type="audio" value="${escape(sounds[key])}"></file-picker></div></div>`).join("");
+  return LOOT_SOUND_EVENTS.map(key => {
+    const label = t(`swade-grid-inventory.Loot.${lootSoundLabels[key]}`);
+    const mute = a("swade-grid-inventory.Loot.MuteSound");
+    const enabled = a("swade-grid-inventory.Loot.EnableSound", {sound: label});
+    return `<div class="form-group"><label for="sgi-loot-sound-${key}">${escape(label)}</label><div class="form-fields">
+      <file-picker id="sgi-loot-sound-${key}" name="${key}" type="audio" value="${escape(sounds[key])}" ${muted?.[key] ? "disabled" : ""}></file-picker>
+      ${muted ? `<input class="sgi-loot-mute" type="checkbox" name="enable-${key}" aria-label="${enabled}" data-tooltip-text="${mute}" ${muted[key] ? "" : "checked"}>` : ""}
+    </div></div>`;
+  }).join("");
 }
 
 export function readLootSounds(form) {
@@ -683,6 +795,7 @@ export function installLoot() {
     }
   });
   const refreshForItem = item => {
+    if (!windows.size || !isGear(item)) return;
     for (const app of windows.values()) {
       if (app.data?.actor !== item.actor?.uuid) continue;
       queueRefresh(app);

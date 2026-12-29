@@ -1,4 +1,4 @@
-import {EVENTS, ID, matchesFlag, settings} from "./model.mjs";
+import {EVENTS, ID, settings} from "./model.mjs";
 
 const wildcardFiles = new Map();
 const bufferLoads = new Map();
@@ -20,22 +20,67 @@ export const normalizeSoundDefaults = value => typeof value === "string"
   ? Object.fromEntries(EVENTS.map(event => [event, value]))
   : value ?? {};
 
-function matchesWildcard(flags, pattern) {
+const compiledSoundRules = new WeakMap();
+const soundEvents = new Map();
+const cleanPath = value => typeof value === "string" ? value.trim() : "";
+
+function wildcardMatcher(pattern) {
   const parts = pattern.split(/\*+/);
   const prefix = parts.shift();
   const suffix = parts.pop();
-  for (const flag of flags) {
-    if (!flag.startsWith(prefix) || !flag.endsWith(suffix)) continue;
-    const end = flag.length - suffix.length;
+  return value => {
+    if (!value.startsWith(prefix) || !value.endsWith(suffix)) return false;
+    const end = value.length - suffix.length;
     let offset = prefix.length;
     for (const part of parts) {
-      const match = flag.indexOf(part, offset);
-      offset = match < 0 ? Infinity : match + part.length;
-      if (offset > end) break;
+      const match = value.indexOf(part, offset);
+      if (match < 0) return false;
+      offset = match + part.length;
+      if (offset > end) return false;
     }
-    if (offset <= end) return true;
+    return offset <= end;
+  };
+}
+
+function compileSoundRules(rules, effects) {
+  const cached = compiledSoundRules.get(rules);
+  if (cached && cached.effects === effects) return cached;
+  const selectors = new Map();
+  const compiled = [];
+  const fallbacks = {};
+  for (const rule of rules) {
+    const paths = Object.fromEntries(Object.entries(rule).filter(([key, value]) => key !== "flag" && cleanPath(value)));
+    if (!Object.keys(paths).length) continue;
+    const expression = rule.flag?.trim();
+    if (!expression) {
+      for (const [event, path] of Object.entries(paths)) fallbacks[event] ??= cleanPath(path);
+      continue;
+    }
+    const branches = [];
+    for (const raw of expression.split(";")) {
+      const terms = [...new Set(raw.split(",").map(value => value.trim().toLowerCase()))];
+      if (terms.includes("")) continue;
+      const group = terms.map(term => {
+        if (selectors.has(term)) return selectors.get(term);
+        const tag = term.startsWith("#");
+        const wildcard = term.includes("*");
+        const flag = tag ? term.slice(1) : term;
+        // Use Better Effects' flag spelling while preserving wildcard characters.
+        const effectPattern = !tag && wildcard ? term.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^a-z0-9*]+/g, "-").replace(/^-+|-+$/g, "") : null;
+        const selector = {tag, flag, type: term, wildcard,
+          match: wildcard ? wildcardMatcher(flag) : null,
+          effect: effectPattern ? wildcardMatcher(effectPattern) : effects?.normalizeFlag?.(term)};
+        selectors.set(term, selector);
+        return selector;
+      });
+      branches.push({group, required: group.length, exact: group.filter(selector => !selector.wildcard).length});
+    }
+    compiled.push({branches, paths});
   }
-  return false;
+  const result = {effects, compiled, fallbacks};
+  compiledSoundRules.set(rules, result);
+  return result;
 }
 
 function outranks(candidate, current) {
@@ -46,62 +91,64 @@ function outranks(candidate, current) {
   return false;
 }
 
-export function soundPath(item, event, rules = [], defaults) {
-  const path = value => typeof value === "string" ? value.trim() : "";
+export function soundPaths(item, events, rules = [], defaults) {
   const itemSettings = settings(item);
-  const override = path(itemSettings.sounds?.[event]);
-  if (override) return override;
+  const result = {};
+  const unresolved = events.filter(event => {
+    const override = cleanPath(itemSettings.sounds?.[event]);
+    if (override) result[event] = override;
+    return !override;
+  });
+  if (!unresolved.length) return result;
 
   const effects = globalThis.game?.modules?.get("swade-better-effects")?.api;
+  const {compiled, fallbacks} = compileSoundRules(rules, effects);
+  const matches = new Map();
+  const ranks = {};
   let flags;
-  const matchesEffect = (flag, wildcard) => {
-    if (!effects?.getFlags) return false;
-    flags ??= new Set(effects.getFlags(item));
-    if (wildcard) {
-      // Use Better Effects' flag spelling while preserving the wildcard characters.
-      const pattern = flag.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-        .replace(/[^a-z0-9*]+/g, "-").replace(/^-+|-+$/g, "");
-      return matchesWildcard(flags, pattern);
-    }
-    return flags.has(effects.normalizeFlag(flag));
-  };
-  const matchGroup = group => {
-    const selectors = new Set(group.split(",").map(value => value.trim().toLowerCase()));
-    let flagTier = 0;
-    let exact = 0;
-    for (const selector of selectors) {
-      if (!selector) return;
-      const wildcard = selector.includes("*");
-      const isTag = selector.startsWith("#");
-      const flagMatch = isTag
-        ? (wildcard ? matchesWildcard(itemSettings.tags ?? [], selector.slice(1)) : matchesFlag(item, selector))
-        : matchesEffect(selector, wildcard);
-      if (flagMatch) flagTier = 1;
-      else if (isTag || !(wildcard ? item.type && matchesWildcard([item.type], selector) : item.type === selector)) return;
-      if (!wildcard) exact++;
-    }
-    return [flagTier, selectors.size, exact];
-  };
+  function matchesSelector(selector) {
+    const previous = matches.get(selector);
+    if (previous !== undefined) return previous;
+    const {tag, flag, match, effect, type, wildcard} = selector;
+    if (!tag && effects?.getFlags) flags ??= effects.getFlags(item);
+    const flagMatch = tag ? (wildcard ? itemSettings.tags?.some(match) : itemSettings.tags?.includes(flag))
+      : (wildcard ? effect && flags?.some(effect) : flags?.includes(effect));
+    const typeMatch = !tag && (wildcard ? item.type && match(item.type) : item.type === type);
+    const rank = flagMatch ? 1 : typeMatch ? 0 : -1;
+    matches.set(selector, rank);
+    return rank;
+  }
 
-  let bestRank;
-  let bestPath;
-  let blankRulePath;
-  for (const rule of rules) {
-    const sound = path(rule[event]);
-    if (!sound) continue;
-    const expression = rule.flag?.trim();
-    if (!expression) {
-      blankRulePath ??= sound;
-      continue;
+  for (const {branches, paths} of compiled) {
+    if (!unresolved.some(event => paths[event])) continue;
+    let best;
+    for (const {group, required, exact} of branches) {
+      let flagTier = 0;
+      let matched = true;
+      for (const selector of group) {
+        const tier = matchesSelector(selector);
+        if (tier < 0) { matched = false; break; }
+        flagTier = Math.max(flagTier, tier);
+      }
+      if (!matched) continue;
+      const rank = [flagTier, required, exact];
+      if (outranks(rank, best)) best = rank;
     }
-    for (const group of expression.split(";")) {
-      const rank = matchGroup(group);
-      if (!rank || !outranks(rank, bestRank)) continue;
-      bestRank = rank;
-      bestPath = sound;
+    if (!best) continue;
+    for (const event of unresolved) {
+      if (!paths[event] || !outranks(best, ranks[event])) continue;
+      ranks[event] = best;
+      result[event] = cleanPath(paths[event]);
     }
   }
-  return bestPath || blankRulePath || path(normalizeSoundDefaults(defaults)[event]) || undefined;
+  const defaultPaths = normalizeSoundDefaults(defaults);
+  for (const event of unresolved) result[event] ??= fallbacks[event] ?? (cleanPath(defaultPaths[event]) || undefined);
+  return result;
+}
+
+export function soundPath(item, event, rules, defaults) {
+  if (!soundEvents.has(event)) soundEvents.set(event, [event]);
+  return soundPaths(item, soundEvents.get(event), rules, defaults)[event];
 }
 
 export async function playSound(item, event) {

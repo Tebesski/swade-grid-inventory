@@ -4,7 +4,7 @@ import {createItem} from "./config.mjs";
 import {bindContainerPainter, containerPainter} from "./container-painter.mjs";
 import {CELL} from "./board.mjs";
 import {bindInventory} from "./interactions.mjs";
-import {LOOT_SOUND_DEFAULTS, lootItems, unplacedLootItems} from "./loot-model.mjs";
+import {LOOT_SOUND_DEFAULTS, LOOT_SOUND_EVENTS, lootItems, unplacedLootItems} from "./loot-model.mjs";
 import {openLootTemplates} from "./loot-templates.mjs";
 import {lootSoundFields, readLootSounds} from "./loot-ui.mjs";
 import {button, node, readInventoryScroll, renderGrid, renderItemList, restoreInventoryScroll} from "./view.mjs";
@@ -22,7 +22,7 @@ const lootActorDefaults = "lootActorDefaults";
 
 function defaultToken(img) {
   const {TOKEN_DISPLAY_MODES, TOKEN_DISPOSITIONS} = CONST;
-  return {actorLink: true, disposition: TOKEN_DISPOSITIONS.NEUTRAL,
+  return {actorLink: false, disposition: TOKEN_DISPOSITIONS.NEUTRAL,
     displayName: TOKEN_DISPLAY_MODES.ALWAYS, displayBars: TOKEN_DISPLAY_MODES.NONE,
     alpha: tokenAlpha, texture: {src: img, scaleX: tokenScale, scaleY: tokenScale}};
 }
@@ -201,7 +201,7 @@ function lootSettingsDialog(title, token, loot, closedImage) {
         <div class="form-group"><label for="sgi-loot-scale">${attr("Scale")}</label><div class="form-fields"><input id="sgi-loot-scale" type="number" name="scale" min="0.01" step="0.01" required value="${Math.round(Math.abs(token.texture.scaleX) * 100) / 100}"></div></div>
         <div class="form-group"><label for="sgi-loot-alpha">${attr("Opacity")}</label><div class="form-fields"><input id="sgi-loot-alpha" type="number" name="alpha" min="0" max="1" step="0.01" required value="${Math.round(token.alpha * 100) / 100}"></div></div>
       </fieldset>
-      <fieldset><legend>${attr("Sounds")}</legend>${lootSoundFields(loot.sounds)}</fieldset>`,
+      <fieldset><legend>${attr("Sounds")}</legend>${lootSoundFields(loot.sounds, closedImage === undefined ? loot.mutedSounds ?? {} : undefined)}</fieldset>`,
     render: (_event, dialog) => {
       const root = dialog.element;
       const painter = root.querySelector("[data-loot-painter]");
@@ -210,6 +210,11 @@ function lootSettingsDialog(title, token, loot, closedImage) {
         dialog.setPosition({height: "auto"});
       });
       painted = bindContainerPainter(root, grid);
+      for (const event of LOOT_SOUND_EVENTS) {
+        const toggle = root.querySelector(`[name="enable-${event}"]`);
+        const picker = root.querySelector(`file-picker[name="${event}"]`);
+        toggle?.addEventListener("change", () => picker.toggleAttribute("disabled", !toggle.checked));
+      }
     },
     buttons: [{action: "save", label: label("Save"), default: true, callback: (_event, {form}) => {
       if (!form.reportValidity()) throw new Error(label("InvalidToken"));
@@ -219,6 +224,8 @@ function lootSettingsDialog(title, token, loot, closedImage) {
       return {
         ...(closedImage !== undefined && {img: readImage("closed") || portrait}),
         loot: {locked: form.elements.locked.checked, blinking: form.elements.blinking.checked,
+          ...(closedImage === undefined && {mutedSounds: Object.fromEntries(LOOT_SOUND_EVENTS.map(event =>
+            [event, !form.elements.namedItem(`enable-${event}`).checked]))}),
           images: Object.fromEntries(Object.keys(lootImageLabels).map(state => [state, readImage(state)])),
           grid: {...grid, ...shape, enabled}, sounds: readLootSounds(form)},
         appearance: {

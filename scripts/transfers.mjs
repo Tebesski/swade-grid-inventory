@@ -1,5 +1,6 @@
 import {ID, isGear, hasInventory} from "./model.mjs";
 import {belongsTo, move, rotation, warn} from "./actions.mjs";
+import {dropLootItem} from "./loot-drag.mjs";
 
 export function preserveTransferPlacement(item, data, options) {
   if (!options.sgiTransfer) return;
@@ -11,6 +12,13 @@ export function preserveTransferPlacement(item, data, options) {
 
 // Custom grids handle their own placement. This hook handles standard SWADE sheets.
 export function transferActorDrop(actor, app, data) {
+  if (data.type === "Item" && data.sgiLoot) {
+    const point = data.sgiDropPoint;
+    const hit = point && app.element?.ownerDocument?.elementFromPoint(point.x, point.y);
+    const other = app.element?.contains(hit) ? hit.closest("[data-item-id]")?.dataset.itemId : undefined;
+    void dropLootItem(data.sgiLoot, actor, other ? {other} : {kind: "loose"}, data.sgiRotation).catch(warn);
+    return false;
+  }
   if (data.sgiPlacement || data.type !== "Item" || !data.uuid || data.uuid.startsWith("Compendium.")) return;
   if (!hasInventory(actor) && actor.type !== "npc") return;
   const item = fromUuidSync(data.uuid);

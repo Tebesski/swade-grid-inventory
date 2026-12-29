@@ -19,6 +19,7 @@ import { bindItemShapeEditor, itemShapeEditor } from "./item-shape-editor.mjs"
 import { containerShape } from "./container-shape.mjs"
 import {bulkCapacity, capitalizeLightBulk, bulkEnabled, bulkReductionMode, bulkValue, parseBulk} from "./bulk.mjs"
 import { normalizeSoundDefaults, preloadInventorySounds } from "./sounds.mjs"
+import { bindSoundFlagPicker } from "./sound-flag-input.mjs"
 import {
    bindSlotDesigner,
    collectSlotGroups,
@@ -287,7 +288,7 @@ function editDialog(title, content, { render, save, width = 560 } = {}) {
             }
          },
       },
-      render: (_event, dialog) => render?.(dialog.element),
+      render: (_event, dialog) => render?.(dialog.element, dialog),
    })
 }
 
@@ -691,7 +692,7 @@ export function editItem(item) {
     <div class="sgi-fields-3">${soundInputs(data.sounds, events)}</div>
   </fieldset>`
    return editDialog(`${item.name} · Inventory Settings`, content, {
-      render: (root) => {
+      render: (root, dialog) => {
          for (const field of root.querySelectorAll('[name="bulkValue"], [name="bulkEquipped"]')) {
             field.addEventListener("input", () => {
                const text = capitalizeLightBulk(field.value)
@@ -699,6 +700,7 @@ export function editItem(item) {
             })
          }
          footprint = bindItemShapeEditor(root, item, data)
+         bindSoundFlagPicker(() => root.querySelector('[name="tags"]'), {inventoryTags: true, sheet: dialog})
          paintedShape = bindContainerPainter(root, container)
          const enabled = root.querySelector('[name="container"]')
          const fields = root.querySelector(".sgi-container-fields")

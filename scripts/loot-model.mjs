@@ -53,9 +53,10 @@ export function lootImageOverride(token, opened) {
 
 export function lootAudio(token, defaults = globalThis.game?.settings?.get?.(ID, LOOT_SOUND_DEFAULTS)) {
   const individual = token.flags?.[ID]?.loot?.sounds;
-  const actor = token.actor?.flags?.[ID]?.loot?.sounds;
+  const actor = token.actor?.flags?.[ID]?.loot;
   return Object.fromEntries(LOOT_SOUND_EVENTS.map(event => [event,
-    [individual?.[event], actor?.[event], defaults?.[event]].find(path => typeof path === "string" && path.trim())?.trim() ?? ""
+    token.actor?.type === LOOT && actor?.mutedSounds?.[event] === true ? ""
+      : [individual?.[event], actor?.sounds?.[event], defaults?.[event]].find(path => typeof path === "string" && path.trim())?.trim() ?? ""
   ]));
 }
 

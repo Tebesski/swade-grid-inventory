@@ -840,12 +840,13 @@ export function swapPlacements(state, slots, item, other, rotated) {
 // Test capacity-independent constraints before rebuilding the actor for each
 // possible rotation. Full validation still checks both replacements together.
 export function replacementFits(state, item, replaced, placement) {
+  if (placement.kind === "loose" || placement.kind === "stored") return true;
   if (placement.kind === "slot") {
     const slot = state.slots.get(placement.slot) ?? state.attachmentSlots.get(placement.slot);
     return !!slot && fitsSlot(item, slot);
   }
   const grid = state.grids.get(placement.container);
-  return !!grid && (grid.list || !cellError(state.gridItems.get(placement.container), grid, item, placement, replaced.id));
+  return !!grid && (grid.list || !cellError(state.gridItems.get(placement.container), grid, item, placement, replaced?.id));
 }
 
 export function replacementPlacements(item, origin, destination, rotated = origin.rotated) {
@@ -853,10 +854,12 @@ export function replacementPlacements(item, origin, destination, rotated = origi
   return fittingRotations(itemShape(settings(item)), rotated).map(turn => ({...destination, rotated: turn}));
 }
 
-export function canRepositionInGrid(state, item, target) {
+export function canRepositionInGrid(state, item, target, {betweenGrids = false} = {}) {
   const origin = state.placements.get(item.id);
+  // Crossing sections can change capacity or discounted Bulk, which needs the full plan.
   if (state.hasRejectedPlacements || state.items.get(item.id) !== item || target.kind !== "grid"
-    || origin?.kind !== "grid" || origin.container !== target.container
+    || origin?.kind !== "grid" || (origin.container !== target.container
+      && (!betweenGrids || state.bulk || state.hasWeightLimits))
     || equipStatus(item, target) !== item.system?.equipStatus) return false;
   // Full planning also reconciles legacy equipment states on attachment slots.
   for (const [id] of state.attachmentSlots) {
@@ -900,6 +903,8 @@ export function repositionGridPair(state, first, second, rotated) {
 export function validateExchange(before, slots, items, changes) {
   const next = buildState(items, slots, changes, false, before.rootStorage);
   for (const [id, placement] of changes) {
+    if (placement.kind === "loose" && !next.placements.has(id) && !next.stored.has(id)) continue;
+    if (placement.kind === "stored" && next.stored.has(id)) continue;
     if (next.placements.get(id) !== placement) return null;
     if (placement.kind === "slot" && before.slots.has(placement.slot)
       && !isActiveSlotItem(next, placement.slot, id)) return null;
@@ -1046,7 +1051,7 @@ export function equipStatus(item, placement) {
   if (placement.kind === "stored") return EQUIP.stored;
   if (placement.kind !== "slot" || placement.inactive) return EQUIP.carried;
   if (placement.twoHands && ["weapon", "shield"].includes(item.type)) return EQUIP.twoHands;
-  if (item.type === "weapon") {
+  if (item.type === "weapon" || item.type === "shield" && HANDS.includes(placement.slot)) {
     if (placement.slot === "main-hand") return EQUIP.mainHand;
     if (placement.slot === "off-hand") return EQUIP.offHand;
     return EQUIP.carried;
